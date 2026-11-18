@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -24,12 +25,20 @@ from data_loader import (
     build_cagr_table,
     build_trend_frame,
     build_universe_cache,
+    cagr_series,
     company_metric_table,
     company_vantage_metrics,
+    annualized_mean_covariance,
     cpi_basket_ranking,
+    efficient_frontier_from_returns,
     evaluate_screens_for_company,
     failure_detail,
     get_company_view,
+    company_market_share_summary,
+    company_market_share_trend,
+    industry_lifecycle_points,
+    industry_lifecycle_summary,
+    industry_lifecycle_trend,
     industry_metric_heatmap_frame,
     industry_metric_median_trend,
     industry_metric_spread_frame,
@@ -42,22 +51,39 @@ from data_loader import (
     macro_trend_frame,
     macro_yoy_frame,
     magic_formula_ranking,
+    market_share_movement_passes,
     merge_market_data,
     metric_moat_passes,
     moat_score,
     net_net_passes,
+    peer_median_with_fallback,
     pmi_status,
     portfolio_metric_trend,
+    portfolio_market_share,
+    portfolio_current_weights,
+    portfolio_frontier_point,
+    portfolio_price_returns,
     portfolio_screen_overlay,
     portfolio_view,
     PORTFOLIO_VIEW_COLUMNS,
     portfolio_fundamentals,
     portfolio_industry_exposure,
     portfolio_weighted_pe,
+    minimum_variance_weights,
+    optimal_shrinkage_intensity,
     relative_valuation_passes,
     relative_valuation_scatter_frame,
+    risk_parity_weights,
     save_universe_cache,
     scalar_metric_passes,
+    shrink_covariance_to_diagonal,
+    underestimated_funnel,
+    underestimated_passes,
+    underestimated_ranking,
+    UNDERESTIMATED_CHECKS,
+    UNDERESTIMATED_FIN_CHECKS,
+    NONFIN_GATE_ORDER,
+    FIN_GATE_ORDER,
     vantage_metrics,
     vijay_malik_passes,
     vijay_malik_pro_passes,
@@ -840,6 +866,10 @@ def test_build_universe_cache_returns_one_row_per_symbol_and_reports_progress():
         "NCAVCashInvRec Latest (Cr)", "Cash Latest (Cr)",
         "PBIT Latest (Cr)", "TotalLiabExEquity Latest (Cr)", "MagicROC Latest (%)", "MagicROCExCash Latest (%)",
         "TaxPayoutRatio Latest (%)", "InterestCoverage Latest (x)", "CurrentRatio Latest (x)",
+        # Underestimated screen (SPEC - Underestimated screen.md): 8 new scalars.
+        "Rev TTM (Cr)", "Net TTM (Cr)", "Exp TTM (Cr)",
+        "NetWorth Y1 (Cr)", "NetWorth Y8 (Cr)", "OI Y1 (Cr)",
+        "Rev Prior TTM (Cr)", "Net Prior TTM (Cr)",
     }
     expected_cols |= {f"Int Y{y} (Cr)" for y in range(1, 11)} | {f"CFO Y{y} (Cr)" for y in range(1, 11)}
     rows_needed = {config["row"] for config in MOAT_METRIC_CONFIG.values()} | CCP_EXTRA_CACHE_ROWS
@@ -875,6 +905,20 @@ def test_build_universe_cache_returns_one_row_per_symbol_and_reports_progress():
     # Capex = Dep = 0.05*Rev for every one of the 10 cached years.
     assert aaa_row["Capex Y1 (Cr)"] == pytest.approx(0.05 * 1024.0)
     assert aaa_row["Capex Y2 (Cr)"] == pytest.approx(0.05 * 512.0)
+    # Underestimated cache fields: AAA has 11 quarters (>=8), so both TTM
+    # (quarters 1-4) and Prior TTM (quarters 5-8) are computable from rev_q
+    # (identical to rev_full) above.
+    assert aaa_row["Rev TTM (Cr)"] == pytest.approx(1024.0 + 512.0 + 256.0 + 128.0)
+    assert aaa_row["Rev Prior TTM (Cr)"] == pytest.approx(64.0 + 32.0 + 16.0 + 8.0)
+    assert aaa_row["Net TTM (Cr)"] == pytest.approx(0.1 * (1024.0 + 512.0 + 256.0 + 128.0))
+    assert aaa_row["Net Prior TTM (Cr)"] == pytest.approx(0.1 * (64.0 + 32.0 + 16.0 + 8.0))
+    assert aaa_row["Exp TTM (Cr)"] == pytest.approx(0.6 * (1024.0 + 512.0 + 256.0 + 128.0))
+    assert aaa_row["OI Y1 (Cr)"] == pytest.approx(0.0)
+    # AAA's BS fixture has no Eq/Res columns at all -> NetWorth is an all-NaN
+    # row on income_statement (add_capex_and_ratios still adds the row), so
+    # both NetWorth cache columns are NaN, not merely absent.
+    assert pd.isna(aaa_row["NetWorth Y1 (Cr)"])
+    assert pd.isna(aaa_row["NetWorth Y8 (Cr)"])
 
     bbb_row = result[result["Symbol"] == "BBB"].iloc[0]
     assert pd.isna(bbb_row["Rev 10Y CAGR (%)"])
@@ -905,8 +949,84 @@ def test_build_universe_cache_returns_one_row_per_symbol_and_reports_progress():
     # diff against.
     assert bbb_row["Capex Y1 (Cr)"] == pytest.approx(10.0)
     assert pd.isna(bbb_row["Capex Y2 (Cr)"])
+    # BBB only has 4 quarters -> the TTM itself (quarters 1-4) is computable,
+    # but Prior TTM (needs quarters 5-8, which don't exist) is NaN.
+    assert bbb_row["Rev TTM (Cr)"] == pytest.approx(50.0 + 48.0 + 46.0 + 44.0)
+    assert pd.isna(bbb_row["Rev Prior TTM (Cr)"])
+    assert pd.isna(bbb_row["Net Prior TTM (Cr)"])
 
     assert progress_calls[-1] == (2, 2)
+
+
+def test_build_universe_cache_net_worth_y1_y8_from_eq_plus_res():
+    # 8 annual years (so Y1 and Y8 both exist), with Eq/Res present this time
+    # (unlike the AAA/BBB fixture above, which has neither) -> NetWorth Y1/Y8
+    # should be Eq+Res for the newest and oldest of the 8 cached years.
+    years = [str(y) for y in range(26, 18, -1)]  # 26..19, most-recent-first
+    is_ddd = make_wide_sheet("DDD", {
+        "Rev": [1000.0] * 8, "Exp": [600.0] * 8, "OI": [0.0] * 8, "Int": [50.0] * 8,
+        "Dep": [30.0] * 8, "Net": [100.0] * 8, "Div": [0.0] * 8,
+    }, years)
+    bs_ddd = make_wide_sheet("DDD", {
+        "NB": [300.0] * 8, "WIP": [50.0] * 8, "Borr": [100.0] * 8,
+        "Eq": [100.0] * 8, "Res": [400.0, 350.0, 300.0, 250.0, 200.0, 150.0, 100.0, 50.0],
+    }, years)
+    quarter_ddd = make_wide_sheet("DDD", {
+        "Rev": [100.0] * 4, "Exp": [60.0] * 4, "OI": [0.0] * 4, "Int": [0.0] * 4,
+        "Dep": [5.0] * 4, "Net": [10.0] * 4,
+    }, ["Q127", "Q426", "Q326", "Q226"])
+
+    sheets = {
+        "Industry": pd.DataFrame({
+            "Symbol": ["DDD"], "Basic Industry": ["Basic D"], "Industry": ["Ind D"],
+            "Sector": ["Sector D"], "Macro-economic Sector": ["Macro D"],
+        }),
+        "Quarter": quarter_ddd, "IS": is_ddd, "BS": bs_ddd,
+    }
+
+    result = build_universe_cache(sheets)
+    ddd_row = result[result["Symbol"] == "DDD"].iloc[0]
+
+    assert ddd_row["NetWorth Y1 (Cr)"] == pytest.approx(100.0 + 400.0)
+    assert ddd_row["NetWorth Y8 (Cr)"] == pytest.approx(100.0 + 50.0)
+
+
+def test_build_universe_cache_interim_bs_column_used_for_balances_not_flows():
+    # A half-year BS column ("27H1") pasted in ahead of two complete fiscal
+    # years. Cash (point-in-time) should be read from it immediately; CFO (a
+    # flow) must skip it and fall back to the latest complete year instead —
+    # same convention company_vantage_metrics follows.
+    years = ["26", "25"]
+    is_ccc = make_wide_sheet("CCC", {
+        "Rev": [200.0, 180.0], "Exp": [120.0, 108.0], "OI": [0.0, 0.0], "Int": [20.0, 18.0],
+        "Dep": [10.0, 9.0], "Net": [20.0, 18.0], "Div": [0.0, 0.0],
+    }, years)
+    bs_ccc = make_wide_sheet("CCC", {
+        "NB": [100.0, 100.0, 100.0], "WIP": [20.0, 20.0, 20.0], "Borr": [50.0, 50.0, 50.0],
+        "CFO": [999.0, 30.0, 28.0], "Cash": [777.0, 40.0, 38.0], "NOS": [10.0, 10.0, 10.0],
+    }, ["27H1", "26", "25"])
+
+    sheets = {
+        "Industry": pd.DataFrame({
+            "Symbol": ["CCC"], "Basic Industry": ["Basic C"], "Industry": ["Ind C"],
+            "Sector": ["Sector C"], "Macro-economic Sector": ["Macro C"],
+        }),
+        "Quarter": make_wide_sheet("CCC", {
+            "Rev": [50.0, 48.0, 46.0, 44.0], "Exp": [30.0, 29.0, 28.0, 27.0],
+            "OI": [0.0] * 4, "Int": [0.0] * 4, "Dep": [2.0] * 4, "Net": [5.0, 4.8, 4.6, 4.4],
+        }, ["Q127", "Q426", "Q326", "Q226"]),
+        "IS": is_ccc,
+        "BS": bs_ccc,
+    }
+
+    result = build_universe_cache(sheets)
+    row = result[result["Symbol"] == "CCC"].iloc[0]
+
+    assert row["Cash Latest (Cr)"] == pytest.approx(777.0)  # point-in-time: picked up immediately
+    assert row["CFO Latest (Cr)"] == pytest.approx(30.0)  # flow: interim column skipped
+    assert row["CFO Y1 (Cr)"] == pytest.approx(30.0)
+    assert row["CFO Y2 (Cr)"] == pytest.approx(28.0)
+    assert row["Int Y1 (Cr)"] == pytest.approx(20.0)  # IS untouched -> Int/CFO stay paired by fiscal year
 
 
 def test_save_and_load_universe_cache_roundtrip(tmp_path):
@@ -1603,6 +1723,660 @@ def test_industry_metric_median_trend_filters_to_group_value():
     assert result["Y1"] == pytest.approx(15.0)
 
 
+# --- industry_lifecycle_trend / industry_lifecycle_points -----------------------------
+
+def _lifecycle_fixture(extra_companies: list[dict] | None = None) -> pd.DataFrame:
+    """Two companies ("A", "B") in Industry "Grp" with 5 years of revenue
+    (Rev Y1 (Cr) = latest ... Rev Y5 (Cr) = oldest) crafted so that, read
+    chronologically oldest-to-latest, total revenue and its growth rate plus
+    each company's share of it produce exactly one of each phase in order:
+    Emergent -> Growth -> Mature -> Decline (the oldest year, Y5, has no
+    prior year to compute growth from, so it's always NA). `extra_companies`
+    lets a test add unrelated companies/groups that must not affect "Grp".
+    """
+    companies = [
+        {
+            "Symbol": "A",
+            "Industry": "Grp",
+            "Rev Y5 (Cr)": 50.0, "Rev Y4 (Cr)": 100.0, "Rev Y3 (Cr)": 80.0, "Rev Y2 (Cr)": 84.0, "Rev Y1 (Cr)": 75.0,
+        },
+        {
+            "Symbol": "B",
+            "Industry": "Grp",
+            "Rev Y5 (Cr)": 50.0, "Rev Y4 (Cr)": 30.0, "Rev Y3 (Cr)": 80.0, "Rev Y2 (Cr)": 84.0, "Rev Y1 (Cr)": 75.0,
+        },
+    ]
+    if extra_companies:
+        companies += extra_companies
+    return pd.DataFrame(companies)
+
+
+def test_industry_lifecycle_trend_classifies_known_sequence():
+    universe = _lifecycle_fixture()
+
+    result = industry_lifecycle_trend(universe, "Industry", "Grp", years=5, mature_growth_threshold=8.0)
+
+    # Chronological: Y5 (oldest, no prior year) -> Y4 -> Y3 -> Y2 -> Y1 (latest).
+    assert list(result.index) == ["Y5", "Y4", "Y3", "Y2", "Y1"]
+    assert pd.isna(result.loc["Y5", "Phase"])
+    assert result.loc["Y4", "Phase"] == "Emergent"  # 30% growth, HHI still rising (A dominant)
+    assert result.loc["Y3", "Phase"] == "Growth"  # ~23% growth, HHI now falling (B caught up)
+    assert result.loc["Y2", "Phase"] == "Mature"  # 5% growth, below the 8% threshold
+    assert result.loc["Y1", "Phase"] == "Decline"  # revenue falls from 168 to 150
+
+    assert result.loc["Y5", "Revenue (Cr)"] == pytest.approx(100.0)
+    assert result.loc["Y4", "Revenue (Cr)"] == pytest.approx(130.0)
+    assert result.loc["Y1", "Revenue (Cr)"] == pytest.approx(150.0)
+
+
+def test_industry_lifecycle_trend_filters_to_group_value():
+    universe = _lifecycle_fixture(extra_companies=[
+        {
+            "Symbol": "C",
+            "Industry": "Other",
+            "Rev Y5 (Cr)": 9999.0, "Rev Y4 (Cr)": 9999.0, "Rev Y3 (Cr)": 9999.0,
+            "Rev Y2 (Cr)": 9999.0, "Rev Y1 (Cr)": 9999.0,
+        },
+    ])
+
+    result = industry_lifecycle_trend(universe, "Industry", "Grp", years=5, mature_growth_threshold=8.0)
+
+    assert result.loc["Y5", "Revenue (Cr)"] == pytest.approx(100.0)
+    assert result.loc["Y4", "Phase"] == "Emergent"
+    assert result.loc["Y1", "Phase"] == "Decline"
+
+
+def test_industry_lifecycle_points_finds_first_transition_of_each_kind():
+    # Phase flips back and forth (Emergent -> Growth -> Emergent -> Growth -> Mature);
+    # only the *first* Emergent->Growth and Growth->Mature crossing should be kept.
+    lifecycle = pd.DataFrame(
+        {"Phase": [pd.NA, "Emergent", "Growth", "Emergent", "Growth", "Mature"]},
+        index=["Y6", "Y5", "Y4", "Y3", "Y2", "Y1"],
+    )
+
+    points = industry_lifecycle_points(lifecycle)
+
+    assert points == {"Annealing": "Y4", "Shakeout": "Y1", "Disruption": None}
+
+
+def test_industry_lifecycle_points_not_observed_when_transition_absent():
+    lifecycle = pd.DataFrame(
+        {"Phase": [pd.NA, "Mature", "Mature", "Mature"]},
+        index=["Y4", "Y3", "Y2", "Y1"],
+    )
+
+    points = industry_lifecycle_points(lifecycle)
+
+    assert points == {"Annealing": None, "Shakeout": None, "Disruption": None}
+
+
+# --- company_market_share_summary / company_market_share_trend ------------------------
+
+def test_company_market_share_summary_current_share_known_split():
+    universe = pd.DataFrame({
+        "Symbol": ["A", "B"],
+        "Basic Industry": ["BI", "BI"],
+        **{f"Rev Y{y} (Cr)": [70.0, 30.0] for y in range(1, 7)},
+    })
+
+    result = company_market_share_summary(universe, min_companies=2)
+
+    a = result[result["Symbol"] == "A"].iloc[0]
+    b = result[result["Symbol"] == "B"].iloc[0]
+    assert a["Current Share (%)"] == pytest.approx(70.0)
+    assert b["Current Share (%)"] == pytest.approx(30.0)
+
+
+def test_company_market_share_summary_share_delta_known_windows():
+    universe = pd.DataFrame({
+        "Symbol": ["A", "B"],
+        "Basic Industry": ["BI", "BI"],
+        # Recent (Y1-Y3): A=80%, B=20%. Prior (Y4-Y6): A=60%, B=40%.
+        "Rev Y1 (Cr)": [80.0, 20.0],
+        "Rev Y2 (Cr)": [80.0, 20.0],
+        "Rev Y3 (Cr)": [80.0, 20.0],
+        "Rev Y4 (Cr)": [60.0, 40.0],
+        "Rev Y5 (Cr)": [60.0, 40.0],
+        "Rev Y6 (Cr)": [60.0, 40.0],
+    })
+
+    result = company_market_share_summary(universe, min_companies=2)
+
+    a = result[result["Symbol"] == "A"].iloc[0]
+    b = result[result["Symbol"] == "B"].iloc[0]
+    assert a["Share Δ (pp)"] == pytest.approx(20.0)  # 80 - 60
+    assert b["Share Δ (pp)"] == pytest.approx(-20.0)  # 20 - 40
+
+
+def test_company_market_share_summary_excludes_thin_groups():
+    universe = pd.DataFrame({
+        "Symbol": ["A", "B"],
+        "Basic Industry": ["Thin", "Thin"],
+        **{f"Rev Y{y} (Cr)": [50.0, 50.0] for y in range(1, 7)},
+    })
+
+    result = company_market_share_summary(universe)  # default min_companies=5
+
+    assert result.empty
+
+
+def test_company_market_share_summary_defaults_to_basic_industry():
+    universe = pd.DataFrame({
+        "Symbol": ["A1", "A2", "B1", "B2"],
+        "Industry": ["Same"] * 4,
+        "Basic Industry": ["X", "X", "Y", "Y"],
+        **{f"Rev Y{y} (Cr)": [90.0, 10.0, 50.0, 50.0] for y in range(1, 7)},
+    })
+
+    result = company_market_share_summary(universe, min_companies=2)
+
+    a1 = result[result["Symbol"] == "A1"].iloc[0]
+    # Would be 45.0 (90 / (90+10+50+50)) if this grouped by "Industry" instead.
+    assert a1["Current Share (%)"] == pytest.approx(90.0)
+
+
+def test_company_market_share_trend_known_split_and_group_isolation():
+    universe = pd.DataFrame({
+        "Symbol": ["A", "B", "C"],
+        "Basic Industry": ["X", "X", "Other"],
+        "Rev Y1 (Cr)": [70.0, 30.0, 9999.0],
+        "Rev Y2 (Cr)": [50.0, 50.0, 9999.0],
+    })
+
+    result = company_market_share_trend(universe, "Basic Industry", "X", years=2)
+
+    assert set(result.columns) == {"Symbol", "Year", "Share (%)"}
+    a_y1 = result[(result["Symbol"] == "A") & (result["Year"] == "Y1")]["Share (%)"].iloc[0]
+    assert a_y1 == pytest.approx(70.0)
+    b_y2 = result[(result["Symbol"] == "B") & (result["Year"] == "Y2")]["Share (%)"].iloc[0]
+    assert b_y2 == pytest.approx(50.0)
+    assert "C" not in result["Symbol"].values
+
+
+# --- market_share_movement_passes / portfolio_market_share ------------------------
+
+def _market_share_fixture() -> pd.DataFrame:
+    """5 companies in one Basic Industry (clears the default min_companies=5):
+    A grows share by +46.15pp, B declines by -46.15pp, C/D/E hold flat (0pp) —
+    padding companies so the group itself clears the reliability bar.
+    """
+    return pd.DataFrame({
+        "Symbol": ["A", "B", "C", "D", "E"],
+        "Basic Industry": ["BI"] * 5,
+        # Recent (Y1-Y3): A=80, B=20, C=D=E=10 each -> total 130.
+        "Rev Y1 (Cr)": [80.0, 20.0, 10.0, 10.0, 10.0],
+        "Rev Y2 (Cr)": [80.0, 20.0, 10.0, 10.0, 10.0],
+        "Rev Y3 (Cr)": [80.0, 20.0, 10.0, 10.0, 10.0],
+        # Prior (Y4-Y6): A=20, B=80, C=D=E=10 each -> total 130.
+        "Rev Y4 (Cr)": [20.0, 80.0, 10.0, 10.0, 10.0],
+        "Rev Y5 (Cr)": [20.0, 80.0, 10.0, 10.0, 10.0],
+        "Rev Y6 (Cr)": [20.0, 80.0, 10.0, 10.0, 10.0],
+    })
+
+
+def test_market_share_movement_passes_growing_and_declining_known_values():
+    universe = _market_share_fixture()
+
+    growing, declining, delta = market_share_movement_passes(
+        universe, growing_threshold=1.0, declining_threshold=-1.0
+    )
+
+    a_idx = universe.index[universe["Symbol"] == "A"][0]
+    b_idx = universe.index[universe["Symbol"] == "B"][0]
+    c_idx = universe.index[universe["Symbol"] == "C"][0]
+
+    assert delta.loc[a_idx] == pytest.approx(46.15, abs=0.01)
+    assert delta.loc[b_idx] == pytest.approx(-46.15, abs=0.01)
+    assert growing.loc[a_idx] is True
+    assert declining.loc[a_idx] is False
+    assert growing.loc[b_idx] is False
+    assert declining.loc[b_idx] is True
+    # A flat, unmoved company fails both thresholds (0pp clears neither bar).
+    assert growing.loc[c_idx] is False
+    assert declining.loc[c_idx] is False
+
+
+def test_market_share_movement_passes_duplicate_symbol_does_not_raise():
+    # Mirrors a real Market sheet pasted with the same Symbol twice: merge_market_data's
+    # left join then duplicates that company's row in-memory. Both duplicate rows carry
+    # the same Rev history, so both should map to the same (non-crashing) Share Delta.
+    universe = pd.concat([_market_share_fixture(), _market_share_fixture().iloc[[0]]], ignore_index=True)
+    assert (universe["Symbol"] == "A").sum() == 2  # the duplicate itself
+
+    growing, declining, delta = market_share_movement_passes(universe)  # must not raise
+
+    a_values = delta[universe["Symbol"] == "A"]
+    assert a_values.nunique() == 1  # both duplicate rows get the same (consistent) value
+    assert pd.notna(a_values.iloc[0])
+
+
+def test_market_share_movement_passes_thin_group_is_na():
+    universe = pd.DataFrame({
+        "Symbol": ["A", "B"],
+        "Basic Industry": ["Thin", "Thin"],
+        **{f"Rev Y{y} (Cr)": [70.0, 30.0] for y in range(1, 7)},
+    })
+
+    growing, declining, delta = market_share_movement_passes(universe)  # default min_companies=5
+
+    assert delta.isna().all()
+    assert growing.isna().all()
+    assert declining.isna().all()
+
+
+def test_market_share_movement_passes_aligns_to_universe_index():
+    universe = _market_share_fixture()
+    universe.index = [100, 101, 102, 103, 104]
+
+    growing, declining, delta = market_share_movement_passes(universe)
+
+    assert list(growing.index) == list(universe.index)
+    assert list(declining.index) == list(universe.index)
+    assert list(delta.index) == list(universe.index)
+    assert len(growing) == len(universe)
+
+
+def test_portfolio_market_share_merges_known_values():
+    universe = pd.concat([_market_share_fixture(), pd.DataFrame({
+        "Symbol": ["LONELY"],
+        "Basic Industry": ["Thin"],
+        **{f"Rev Y{y} (Cr)": [100.0] for y in range(1, 7)},
+    })], ignore_index=True)
+    holdings = pd.DataFrame({"Symbol": ["A", "LONELY"]})
+
+    result = portfolio_market_share(holdings, universe)
+
+    a_row = result[result["Symbol"] == "A"].iloc[0]
+    assert a_row["Basic Industry"] == "BI"
+    assert a_row["Current Share (%)"] == pytest.approx(80 / 130 * 100, abs=0.01)
+    assert a_row["Share Δ (pp)"] == pytest.approx(46.15, abs=0.01)
+
+    lonely_row = result[result["Symbol"] == "LONELY"].iloc[0]
+    assert lonely_row["Basic Industry"] == "Thin"  # still populated, even though it's a thin group
+    assert pd.isna(lonely_row["Current Share (%)"])
+    assert pd.isna(lonely_row["Share Δ (pp)"])
+
+
+# --- portfolio_price_returns / efficient_frontier_from_returns / portfolio_frontier_point ------
+
+
+def test_portfolio_price_returns_excludes_missing_and_thin_coverage_symbols():
+    dates = pd.date_range("2024-01-07", periods=10, freq="7D")
+    price_history = pd.DataFrame({
+        "Date": dates,
+        "A": [100.0, 101, 102, 103, 104, 105, 106, 107, 108, 109],
+        "B": [50.0, 51, 52, 53, 54, 55, 56, 57, 58, 59],
+        # 5 of 10 weeks are 0 (not-yet-listed placeholder) -> 50% coverage, below the 80% bar.
+        "C": [100.0, 0, 100, 0, 100, 0, 100, 0, 100, 0],
+    })
+    sheets = {"Portfolio price history": price_history}
+
+    returns, excluded = portfolio_price_returns(sheets, ["A", "B", "C", "D"], lookback_years=5)
+
+    assert sorted(returns.columns) == ["A", "B"]
+    assert excluded == ["C", "D"]  # C: thin coverage; D: never a column at all
+
+
+def test_portfolio_price_returns_masks_zero_prices_as_missing():
+    dates = pd.date_range("2024-01-07", periods=10, freq="7D")
+    price_history = pd.DataFrame({
+        "Date": dates,
+        # A single 0.0 at index 2 (one week before the stock was "listed") -> 90% coverage, kept.
+        "A": [100.0, 100, 0, 105, 110, 112, 114, 116, 118, 120],
+        "B": [50.0, 51, 52, 53, 54, 55, 56, 57, 58, 59],  # always present, keeps rows from being dropped
+    })
+    sheets = {"Portfolio price history": price_history}
+
+    returns, excluded = portfolio_price_returns(sheets, ["A", "B"], lookback_years=5)
+
+    assert excluded == []
+    assert "A" in returns.columns
+    # The week of the 0.0 itself, and the transition back out of it, can't produce a return.
+    assert pd.isna(returns.loc[dates[2], "A"])
+    assert pd.isna(returns.loc[dates[3], "A"])
+    assert returns.loc[dates[1], "A"] == pytest.approx(0.0)
+    assert returns.loc[dates[4], "A"] == pytest.approx(110 / 105 - 1)
+
+
+def _two_asset_returns_fixture() -> pd.DataFrame:
+    """Orthogonal (correlation == 0 exactly) deviation patterns for A and B,
+    so the textbook two-asset global-minimum-variance weight collapses to
+    the simple `w_A = varB / (varA + varB)` case — independently computable
+    in a test without reimplementing the optimizer.
+    """
+    return pd.DataFrame({
+        "A": [0.07, 0.03, 0.07, 0.03],  # mean 0.05, deviations [0.02, -0.02, 0.02, -0.02]
+        "B": [0.05, 0.05, -0.01, -0.01],  # mean 0.02, deviations [0.03, 0.03, -0.03, -0.03]
+    })
+
+
+def test_efficient_frontier_from_returns_two_asset_matches_closed_form_min_variance():
+    returns = _two_asset_returns_fixture()
+    var_a, var_b = returns["A"].var(), returns["B"].var()
+    cov_ab = returns["A"].cov(returns["B"])
+    assert cov_ab == pytest.approx(0.0, abs=1e-9)  # confirms the orthogonal construction
+
+    w_a = var_b / (var_a + var_b)
+    w_b = 1 - w_a
+    mean_a, mean_b = returns["A"].mean(), returns["B"].mean()
+    expected_return_pct = (w_a * mean_a + w_b * mean_b) * 52 * 100
+    expected_var = w_a**2 * var_a + w_b**2 * var_b + 2 * w_a * w_b * cov_ab
+    expected_vol_pct = (expected_var * 52) ** 0.5 * 100
+
+    frontier = efficient_frontier_from_returns(returns, num_points=10)
+    min_var_row = frontier.sort_values("Volatility (%)").iloc[0]
+
+    assert min_var_row["Return (%)"] == pytest.approx(expected_return_pct, abs=0.5)
+    assert min_var_row["Volatility (%)"] == pytest.approx(expected_vol_pct, abs=0.5)
+
+
+def test_efficient_frontier_from_returns_weights_are_long_only_and_sum_to_one():
+    # A and B are perfectly correlated (B's deviations are exactly 2x A's) but with very
+    # different variances and means. The *unconstrained* min-variance weight here is a known
+    # short (w_A=2, w_B=-1, worked out by hand from the classic 2-asset formula) — a long-only
+    # solver must instead clamp to the boundary (w_A=1, w_B=0, i.e. hold only the lower-variance
+    # asset), so every achieved frontier point must stay within [mean_A, mean_B] annualized.
+    returns = pd.DataFrame({
+        "A": [0.04, -0.02, 0.04, -0.02],  # mean 0.01
+        "B": [0.14, 0.02, 0.14, 0.02],  # mean 0.08, deviations exactly 2x A's
+    })
+    mean_a, mean_b = returns["A"].mean() * 52 * 100, returns["B"].mean() * 52 * 100
+
+    frontier = efficient_frontier_from_returns(returns, num_points=10)
+
+    assert not frontier.empty
+    assert (frontier["Return (%)"] >= mean_a - 0.5).all()
+    assert (frontier["Return (%)"] <= mean_b + 0.5).all()
+    # The global min-variance point should land at the long-only boundary (100% A) — the
+    # unconstrained/shorting solution would instead land far outside [mean_a, mean_b].
+    min_var_row = frontier.sort_values("Volatility (%)").iloc[0]
+    assert min_var_row["Return (%)"] == pytest.approx(mean_a, abs=0.5)
+
+
+def test_efficient_frontier_from_returns_includes_per_asset_weight_columns():
+    returns = _two_asset_returns_fixture()
+
+    frontier = efficient_frontier_from_returns(returns, num_points=10)
+
+    assert "A" in frontier.columns and "B" in frontier.columns
+    # Every point's own A/B weights are long-only and sum to 1 (budget constraint holds exactly).
+    assert (frontier["A"] >= -1e-6).all() and (frontier["A"] <= 1 + 1e-6).all()
+    assert (frontier["B"] >= -1e-6).all() and (frontier["B"] <= 1 + 1e-6).all()
+    assert (frontier["A"] + frontier["B"]).apply(lambda s: s == pytest.approx(1.0, abs=1e-4)).all()
+    # And each row's own Return (%) must match what that row's own weights imply.
+    mu = returns.mean() * 52 * 100
+    for _, row in frontier.iterrows():
+        implied_return = row["A"] * mu["A"] + row["B"] * mu["B"]
+        assert row["Return (%)"] == pytest.approx(implied_return, abs=0.5)
+
+
+def test_efficient_frontier_from_returns_too_few_assets_is_empty():
+    returns = pd.DataFrame({"A": [0.01, 0.02, -0.01, 0.03]})
+    assert efficient_frontier_from_returns(returns).empty
+
+
+def test_portfolio_frontier_point_renormalizes_over_included_symbols_only():
+    returns = _two_asset_returns_fixture()
+    holdings = pd.DataFrame({"Symbol": ["A", "B", "C"], "Current Value": [100.0, 300.0, 50.0]})
+
+    point = portfolio_frontier_point(returns, holdings)
+
+    w = pd.Series([0.25, 0.75], index=["A", "B"])  # C excluded, 100/400 & 300/400 of the rest
+    mu = returns.mean() * 52
+    sigma = returns.cov() * 52
+    expected_return_pct = float(w @ mu) * 100
+    expected_vol_pct = float((w @ sigma @ w) ** 0.5) * 100
+
+    assert point["return_pct"] == pytest.approx(expected_return_pct, abs=1e-6)
+    assert point["volatility_pct"] == pytest.approx(expected_vol_pct, abs=1e-6)
+    assert point["weight_covered_pct"] == pytest.approx(400 / 450 * 100, abs=1e-6)
+
+
+def test_portfolio_current_weights_renormalizes_and_excludes_missing():
+    returns = _two_asset_returns_fixture()
+    holdings = pd.DataFrame({"Symbol": ["A", "B", "C"], "Current Value": [100.0, 300.0, 50.0]})
+
+    weights = portfolio_current_weights(returns, holdings)
+
+    assert list(weights.index) == ["A", "B"]
+    assert weights["A"] == pytest.approx(0.25)
+    assert weights["B"] == pytest.approx(0.75)
+
+
+def test_portfolio_current_weights_all_zero_when_nothing_matches():
+    returns = _two_asset_returns_fixture()
+    holdings = pd.DataFrame({"Symbol": ["C", "D"], "Current Value": [100.0, 200.0]})
+
+    weights = portfolio_current_weights(returns, holdings)
+
+    assert (weights == 0.0).all()
+
+
+# --- shrink_covariance_to_diagonal / optimal_shrinkage_intensity / annualized_mean_covariance ----
+
+
+def test_shrink_covariance_to_diagonal_boundaries_and_scaling():
+    sigma = np.array([[4.0, 2.0, 1.0], [2.0, 9.0, 3.0], [1.0, 3.0, 1.0]])
+
+    unchanged = shrink_covariance_to_diagonal(sigma, 0.0)
+    assert np.allclose(unchanged, sigma)
+
+    fully_diagonal = shrink_covariance_to_diagonal(sigma, 1.0)
+    assert np.allclose(fully_diagonal, np.diag(np.diag(sigma)))
+
+    half = shrink_covariance_to_diagonal(sigma, 0.5)
+    assert half[0, 1] == pytest.approx(1.0)  # 2.0 * (1 - 0.5)
+    assert half[0, 0] == pytest.approx(4.0)  # diagonal always untouched
+    assert half[1, 1] == pytest.approx(9.0)
+
+    # clamped outside [0, 1]
+    assert np.allclose(shrink_covariance_to_diagonal(sigma, -1.0), sigma)
+    assert np.allclose(shrink_covariance_to_diagonal(sigma, 2.0), np.diag(np.diag(sigma)))
+
+
+def test_optimal_shrinkage_intensity_matches_hand_formula():
+    returns = pd.DataFrame({
+        "A": [0.02, -0.01, 0.03, 0.00, 0.01],
+        "B": [0.01, 0.02, -0.02, 0.01, 0.03],
+        "C": [-0.01, 0.00, 0.02, 0.02, -0.01],
+    })
+
+    intensity = optimal_shrinkage_intensity(returns)
+
+    x = returns.to_numpy() - returns.to_numpy().mean(axis=0)
+    t, n = x.shape
+    s = (x.T @ x) / t
+    off_diag = ~np.eye(n, dtype=bool)
+    outer = np.einsum("ti,tj->tij", x, x)
+    pi = ((outer - s) ** 2).mean(axis=0)
+    expected = np.clip(pi[off_diag].sum() / (s[off_diag] ** 2).sum() / t, 0.0, 1.0)
+
+    assert intensity == pytest.approx(expected)
+    assert 0.0 <= intensity <= 1.0
+
+
+def test_optimal_shrinkage_intensity_too_few_periods_is_zero():
+    returns = pd.DataFrame({"A": [0.01, 0.02], "B": [0.02, -0.01]})
+    assert optimal_shrinkage_intensity(returns) == 0.0
+
+
+def test_annualized_mean_covariance_shrinkage_only_affects_off_diagonal():
+    # A and B are perfectly correlated here (nonzero covariance), unlike the orthogonal
+    # fixture used elsewhere, so shrinking actually has something to shrink.
+    returns = pd.DataFrame({
+        "A": [0.04, -0.02, 0.04, -0.02],
+        "B": [0.14, 0.02, 0.14, 0.02],
+    })
+
+    mu_raw, sigma_raw = annualized_mean_covariance(returns, shrinkage=0.0)
+    mu_shrunk, sigma_shrunk = annualized_mean_covariance(returns, shrinkage=0.5)
+
+    assert np.allclose(mu_raw, mu_shrunk)  # mean is never shrunk
+    assert sigma_raw[0, 0] == pytest.approx(sigma_shrunk[0, 0])  # diagonal untouched
+    assert not np.allclose(sigma_raw, sigma_shrunk)  # off-diagonal changed
+
+
+# --- minimum_variance_weights / risk_parity_weights ----------------------------------------
+
+
+def test_minimum_variance_weights_matches_closed_form():
+    returns = _two_asset_returns_fixture()
+    var_a, var_b = returns["A"].var(), returns["B"].var()
+    w_a_expected = var_b / (var_a + var_b)
+
+    weights = minimum_variance_weights(returns)
+
+    assert weights["A"] == pytest.approx(w_a_expected, abs=1e-3)
+    assert weights["B"] == pytest.approx(1 - w_a_expected, abs=1e-3)
+
+
+def test_minimum_variance_weights_respects_max_weight_cap():
+    returns = _two_asset_returns_fixture()  # unconstrained optimum is ~69%/31%
+
+    weights = minimum_variance_weights(returns, max_weight=0.6)
+
+    assert (weights <= 0.6 + 1e-4).all()
+    assert weights.sum() == pytest.approx(1.0, abs=1e-4)
+
+
+def test_minimum_variance_weights_respects_sector_cap():
+    returns = pd.DataFrame({
+        "A": [0.04, -0.02, 0.04, -0.02],  # low variance, naturally strongly preferred
+        "B": [0.14, 0.02, 0.14, 0.02],  # perfectly correlated with A, higher variance
+        "C": [0.5, -0.5, 0.5, -0.5],  # uncorrelated with A/B, but far higher variance -> naturally avoided
+    })
+    sectors = pd.Series(["X", "X", "Y"], index=returns.columns)
+    # max_sector_weight applies to every distinct sector uniformly (both X and Y here), so it
+    # must stay >= 0.5 for X+Y to still be able to reach 1.0 total; 0.6 is tight enough to bind
+    # (the optimizer naturally wants ~100% in X) while staying feasible.
+
+    capped = minimum_variance_weights(returns, sector_by_symbol=sectors, max_sector_weight=0.6)
+
+    # Without the cap, the optimizer would put ~100% into sector X (A); the cap forces exactly
+    # 0.6 there and pushes the rest into the otherwise-clearly-worse C instead.
+    assert capped[["A", "B"]].sum() == pytest.approx(0.6, abs=1e-3)
+    assert capped.sum() == pytest.approx(1.0, abs=1e-4)
+
+
+def test_minimum_variance_weights_too_few_assets_is_empty():
+    returns = pd.DataFrame({"A": [0.01, 0.02, -0.01, 0.03]})
+    assert minimum_variance_weights(returns).empty
+
+
+def test_risk_parity_weights_two_asset_matches_inverse_volatility_closed_form():
+    # For exactly 2 assets, equal risk contribution reduces to inverse-volatility weighting
+    # regardless of correlation (the cross/covariance term cancels algebraically).
+    returns = _two_asset_returns_fixture()
+    std_a, std_b = returns["A"].std(), returns["B"].std()
+    w_a_expected = std_b / (std_a + std_b)
+
+    weights = risk_parity_weights(returns)
+
+    assert weights["A"] == pytest.approx(w_a_expected, abs=1e-3)
+    assert weights["B"] == pytest.approx(1 - w_a_expected, abs=1e-3)
+
+
+def test_risk_parity_weights_respects_max_weight_cap():
+    returns = _two_asset_returns_fixture()  # unconstrained optimum is ~60%/40%
+    # For 2 assets, _portfolio_optimization_constraints auto-raises any cap below 1/n=0.5 to
+    # 0.5 (otherwise the budget constraint sum(w)==1 could never be met) — so the cap has to
+    # sit strictly between 0.5 and the natural 0.6 optimum to actually test binding behavior.
+
+    weights = risk_parity_weights(returns, max_weight=0.55)
+
+    assert weights["A"] == pytest.approx(0.55, abs=1e-3)
+    assert weights.sum() == pytest.approx(1.0, abs=1e-4)
+
+
+def test_risk_parity_weights_too_few_assets_is_empty():
+    returns = pd.DataFrame({"A": [0.01, 0.02, -0.01, 0.03]})
+    assert risk_parity_weights(returns).empty
+
+
+# --- efficient_frontier_from_returns: caps, shrinkage, infeasibility -----------------------
+
+
+def test_efficient_frontier_from_returns_respects_max_weight_cap():
+    returns = pd.DataFrame({
+        "A": [0.04, -0.02, 0.04, -0.02],
+        "B": [0.14, 0.02, 0.14, 0.02],
+        "C": [0.01, 0.01, -0.01, -0.01],
+    })
+
+    frontier = efficient_frontier_from_returns(returns, num_points=10, max_weight=0.5)
+
+    assert not frontier.empty
+    for symbol in ["A", "B", "C"]:
+        assert (frontier[symbol] <= 0.5 + 1e-4).all()
+
+
+def test_efficient_frontier_from_returns_shrinkage_changes_min_variance_point():
+    returns = pd.DataFrame({
+        "A": [0.04, -0.02, 0.04, -0.02],
+        "B": [0.14, 0.02, 0.14, 0.02],
+    })
+
+    unshrunk = efficient_frontier_from_returns(returns, num_points=5, shrinkage=0.0)
+    shrunk = efficient_frontier_from_returns(returns, num_points=5, shrinkage=0.9)
+
+    assert not unshrunk.empty and not shrunk.empty
+    unshrunk_min_var = unshrunk.sort_values("Volatility (%)").iloc[0]
+    shrunk_min_var = shrunk.sort_values("Volatility (%)").iloc[0]
+    # A and B are perfectly correlated; heavily shrinking that correlation toward 0 changes
+    # what the minimum-variance point actually is.
+    assert shrunk_min_var["Volatility (%)"] != pytest.approx(unshrunk_min_var["Volatility (%)"], abs=0.01)
+
+
+def test_efficient_frontier_from_returns_infeasible_sector_caps_returns_empty():
+    returns = pd.DataFrame({
+        "A": [0.04, -0.02, 0.04, -0.02],
+        "B": [0.14, 0.02, 0.14, 0.02],
+        "C": [0.01, 0.01, -0.01, -0.01],
+    })
+    sectors = pd.Series(["X", "X", "Y"], index=returns.columns)
+    # Both sectors capped at 0.1 -> at most 0.2 total weight achievable, can never sum to 1.
+    frontier = efficient_frontier_from_returns(returns, sector_by_symbol=sectors, max_sector_weight=0.1)
+    assert frontier.empty
+
+
+def test_industry_lifecycle_summary_counts_by_level_and_phase():
+    # "Grp": the same crafted sequence as _lifecycle_fixture -> latest phase Decline.
+    decline_group = _lifecycle_fixture()
+
+    # "Flat": constant revenue every year -> 0% growth every year after the
+    # first -> Mature the whole window.
+    mature_group = pd.DataFrame([
+        {
+            "Symbol": "C", "Industry": "Flat",
+            "Rev Y5 (Cr)": 100.0, "Rev Y4 (Cr)": 100.0, "Rev Y3 (Cr)": 100.0, "Rev Y2 (Cr)": 100.0, "Rev Y1 (Cr)": 100.0,
+        },
+        {
+            "Symbol": "D", "Industry": "Flat",
+            "Rev Y5 (Cr)": 100.0, "Rev Y4 (Cr)": 100.0, "Rev Y3 (Cr)": 100.0, "Rev Y2 (Cr)": 100.0, "Rev Y1 (Cr)": 100.0,
+        },
+    ])
+    universe = pd.concat([decline_group, mature_group], ignore_index=True)
+
+    result = industry_lifecycle_summary(
+        universe, levels=["Industry"], years=5, mature_growth_threshold=8.0, min_companies=2
+    )
+
+    assert result.loc["Industry", "Decline"] == 1  # "Grp"
+    assert result.loc["Industry", "Mature"] == 1  # "Flat"
+    assert result.loc["Industry", "Emergent"] == 0
+    assert result.loc["Industry", "Growth"] == 0
+    assert result.loc["Industry", "Not Classified"] == 0
+
+
+def test_industry_lifecycle_summary_excludes_thin_groups():
+    universe = _lifecycle_fixture()  # "Grp" has only 2 companies, below the default min_companies=5
+
+    result = industry_lifecycle_summary(universe, levels=["Industry"], mature_growth_threshold=8.0)
+
+    assert result.loc["Industry", "Not Classified"] == 1
+    assert result.loc["Industry", "Decline"] == 0
+
+
 # --- portfolio_metric_trend ---------------------------------------------------------
 
 def test_portfolio_metric_trend_weighted_average_per_year():
@@ -1971,6 +2745,34 @@ def test_company_vantage_metrics_matches_hand_computed_values():
     assert result["multiple"] == pytest.approx(0.5)  # 850/1700
 
 
+def test_company_vantage_metrics_interim_bs_column_used_for_balances_not_flows():
+    # An interim half-year column ("27H1") is pasted in ahead of the full FY27
+    # close, same shape as test_company_vantage_metrics_matches_hand_computed_values
+    # but with one extra BS-only column at the front. Cash/NOS (point-in-time)
+    # should pick it up immediately; CFO (a flow) must be skipped in favor of
+    # the last complete annual column, so WA CFO/Cashflow/Loan are unaffected —
+    # and, just as important, Int stays paired with the *same* fiscal year's
+    # CFO instead of silently shifting by one year.
+    years = [str(y) for y in range(26, 16, -1)]
+    is_table = make_table({"Int": [50.0] * 10}, columns=years)
+    bs_table = make_table(
+        {"CFO": [999.0, 500.0, 500.0, 500.0, 500.0, 500.0, 500.0, 500.0, 500.0, 500.0, 500.0],
+         "Cash": [777.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0, 200.0],
+         "NOS": [10_000_000.0] * 11},
+        columns=["27H1"] + years,
+    )
+
+    result = company_vantage_metrics(is_table, bs_table, price=850.0, decay=0.85, rate=0.10)
+
+    assert result["cash"] == 777.0  # point-in-time: picked up immediately
+    assert result["wa_cfo"] == 500.0  # flow: interim column skipped, stays aligned with Int
+    assert result["wa_interest"] == 50.0
+    assert result["cashflow"] == 450.0
+    assert result["loan"] == 1500.0
+    assert result["total_value"] == 2277.0  # 1500 loan + 777 cash
+    assert result["multiple"] == pytest.approx(850.0 / 2277.0)
+
+
 # --- magic_formula_ranking -----------------------------------------------------------
 
 def _magic_formula_universe(companies: dict) -> pd.DataFrame:
@@ -2107,7 +2909,13 @@ def make_universe_df(companies: list[dict]) -> pd.DataFrame:
     fixture that doesn't care about the Basic Industry/Industry distinction
     keeps behaving identically), and optionally a list of 10 values for any
     key in _COMFORTABLE_PASS_VALUES to override that row (everything else
-    defaults to a flat comfortable-pass value).
+    defaults to a flat comfortable-pass value). For the Underestimated screen:
+    "sector" (defaults to "Sector X" — non-financial; pass "Financial
+    Services" for the financial track), "rev"/"net" (8-value lists, Y1..Y8
+    (Cr); flat by default — deterministic, not tuned to pass every
+    Underestimated gate, same spirit as everything else here) and the
+    scalars "net_worth_y1"/"net_worth_y8"/"oi_y1"/"op_y1"/"rev_ttm"/
+    "net_ttm"/"exp_ttm"/"rev_prior_ttm"/"net_prior_ttm".
     """
     records = []
     for company in companies:
@@ -2115,6 +2923,9 @@ def make_universe_df(companies: list[dict]) -> pd.DataFrame:
             "Symbol": company["Symbol"],
             "Industry": company["Industry"],
             "Basic Industry": company.get("basic_industry", company["Industry"]),
+            # Non-financial by default — "sector" overrides to "Financial Services"
+            # for a test that needs the Underestimated screen's financial track.
+            "Sector": company.get("sector", "Sector X"),
             "SSGR (%)": company.get("ssgr_pct", 50.0),
             "Rev 10Y CAGR (%)": company.get("rev_cagr", 20.0),  # >15 (Vijay Malik) and <50 (SSGR default)
             "SSGR Passes": company.get("ssgr_passes", True),
@@ -2144,6 +2955,14 @@ def make_universe_df(companies: list[dict]) -> pd.DataFrame:
             # fallback used by relative_valuation_passes.
             "PE": company.get("pe", 10.0),
         }
+        # Market Share screen: flat Y1-Y6 revenue by default (every company in a
+        # fixture with equal "rev" shares alike -> Share Delta 0.0, a definite
+        # value, not NaN) — override via "rev" (a list of 8 values, Y1..Y8 — Y7/Y8
+        # only matter to the Underestimated screen's 7-year gates) for a test
+        # that needs a known Share Delta or a known Underestimated verdict.
+        rev = company.get("rev", [1000.0] * 8)
+        for y in range(1, 9):
+            record[f"Rev Y{y} (Cr)"] = rev[y - 1]
         vantage_cfo = company.get("vantage_cfo", [500.0] * 10)
         vantage_int = company.get("vantage_int", [50.0] * 10)
         for y in range(1, 11):
@@ -2153,6 +2972,21 @@ def make_universe_df(companies: list[dict]) -> pd.DataFrame:
             values = company.get(row, [default_val] * 10)
             for y in range(1, 11):
                 record[f"{row} Y{y} (%)"] = values[y - 1]
+        # Underestimated screen (SPEC - Underestimated screen.md): "net" is a
+        # list of 8 values, Y1..Y8 (Cr) — flat by default, same "deterministic
+        # but not tuned to pass" spirit as the flat "rev" default above.
+        net = company.get("net", [100.0] * 8)
+        for y in range(1, 9):
+            record[f"Net Y{y} (Cr)"] = net[y - 1]
+        record["NetWorth Y1 (Cr)"] = company.get("net_worth_y1", 1000.0)
+        record["NetWorth Y8 (Cr)"] = company.get("net_worth_y8", 1000.0)
+        record["OI Y1 (Cr)"] = company.get("oi_y1", 20.0)
+        record["OP Y1 (Cr)"] = company.get("op_y1", 150.0)
+        record["Rev TTM (Cr)"] = company.get("rev_ttm", rev[0])
+        record["Net TTM (Cr)"] = company.get("net_ttm", net[0])
+        record["Exp TTM (Cr)"] = company.get("exp_ttm", rev[0] - 150.0)
+        record["Rev Prior TTM (Cr)"] = company.get("rev_prior_ttm", rev[0])
+        record["Net Prior TTM (Cr)"] = company.get("net_prior_ttm", net[0])
         records.append(record)
     return pd.DataFrame(records)
 
@@ -2169,19 +3003,35 @@ def _default_overrides() -> dict:
     overrides["vantage"] = {"decay": 0.85, "rate": 0.10, "min_threshold": 0.0, "max_threshold": 1.0}
     overrides["magic_formula"] = {"min_market_cap": 0.0}
     overrides["relative_valuation"] = {"percentile": 0.25, "min_market_cap": 0.0}
+    overrides["market_share"] = {"growing_threshold": 1.0, "declining_threshold": -1.0}
     return overrides
 
 
 def test_evaluate_screens_for_company_all_pass():
     # Alone in its "industry" (well below min_companies=5), so every industry
-    # threshold falls back to each screen's flat default -> deterministic.
+    # threshold falls back to each screen's flat default -> deterministic. The
+    # two Market Share rows are one exception: alone, this company has no
+    # Basic Industry peers at all, so company_market_share_summary excludes it
+    # and both rows come back "not enough peer data" rather than a pass.
+    # "Underestimated" is the other exception: make_universe_df's default
+    # flat "rev" (Y1..Y8 all 1000.0, for Market Share's own zero-delta
+    # default) gives a 7-year revenue CAGR of exactly 0%, so this company
+    # fails gate 3 ("Revenue growth") deterministically.
     universe = make_universe_df([{"Symbol": "PASSER", "Industry": "Ind X"}])
 
     result = evaluate_screens_for_company(universe, "PASSER", _default_overrides())
 
-    assert len(result) == 30  # SSGR + 7 moats + 4 nalanda + 2 ccp + vijay malik + 9 vm pro + 2 net-net + vantage + 2 magic formula + relative valuation
-    assert (result["Passes"] == True).all()  # noqa: E712
-    assert (result["Detail"] == "—").all()
+    assert len(result) == 33  # SSGR + 7 moats + 4 nalanda + 2 ccp + vijay malik + 9 vm pro + 2 net-net + vantage + 2 magic formula + relative valuation + 2 market share + underestimated
+    is_market_share = result["Filter"].str.startswith("Market Share")
+    is_underestimated = result["Filter"] == "Underestimated"
+    is_exempt = is_market_share | is_underestimated
+    assert (result.loc[~is_exempt, "Passes"] == True).all()  # noqa: E712
+    assert (result.loc[~is_exempt, "Detail"] == "—").all()
+    assert result.loc[is_market_share, "Passes"].isna().all()
+    assert (result.loc[is_market_share, "Detail"] == "not enough peer data in this Basic Industry").all()
+    ue_row = result.loc[is_underestimated].iloc[0]
+    assert ue_row["Passes"] == False  # noqa: E712
+    assert "Revenue growth" in ue_row["Detail"]
 
 
 def test_evaluate_screens_for_company_reports_failing_years():
@@ -2419,7 +3269,7 @@ def test_evaluate_screens_for_company_symbol_not_in_universe():
 
     result = evaluate_screens_for_company(universe, "NOT_THERE", _default_overrides())
 
-    assert len(result) == 30
+    assert len(result) == 33
     assert result["Passes"].isna().all()
     assert (result["Detail"] == "not in Screens cache — click Refresh on the Screens page").all()
 
@@ -2428,7 +3278,8 @@ def test_evaluate_screens_for_company_symbol_not_in_universe():
 
 def test_portfolio_screen_overlay_matches_evaluate_screens_for_company():
     # Same "alone in its industry" shape as test_evaluate_screens_for_company_all_pass,
-    # so every screen should pass for both holdings.
+    # so every screen should pass for both holdings — except the two Market Share
+    # rows, which come back NA (no Basic Industry peers), same as that test.
     universe = make_universe_df([
         {"Symbol": "PASSER", "Industry": "Ind X"},
         {"Symbol": "ALSO_GOOD", "Industry": "Ind Y"},
@@ -2443,10 +3294,13 @@ def test_portfolio_screen_overlay_matches_evaluate_screens_for_company():
         single = evaluate_screens_for_company(universe, symbol, _default_overrides())
         overlay_row = overlay[overlay["Symbol"] == symbol].iloc[0]
         for _, single_row in single.iterrows():
-            assert overlay_row[single_row["Filter"]] == single_row["Passes"] or (
-                pd.isna(overlay_row[single_row["Filter"]]) and pd.isna(single_row["Passes"])
-            )
-        assert overlay_row["Screens Passed"] == len(screen_columns)
+            overlay_val = overlay_row[single_row["Filter"]]
+            single_val = single_row["Passes"]
+            if pd.isna(single_val):
+                assert pd.isna(overlay_val)
+            else:
+                assert overlay_val == single_val
+        assert overlay_row["Screens Passed"] == (single["Passes"] == True).sum()  # noqa: E712
 
 
 def test_portfolio_screen_overlay_unknown_symbol_is_all_na():
@@ -2472,8 +3326,402 @@ def test_portfolio_screen_overlay_screens_passed_counts_true_only():
 
     row = overlay.iloc[0]
     assert row["Market Cap"] == False  # noqa: E712
-    assert row["Screens Passed"] == sum(1 for c in screen_columns if row[c] == True)  # noqa: E712
+    assert row["Screens Passed"] == sum(1 for c in screen_columns if pd.notna(row[c]) and row[c] == True)  # noqa: E712
     assert row["Screens Passed"] < len(screen_columns)
+
+
+# --- Underestimated screen (SPEC - Underestimated screen.md) ------------------
+
+def _ue_geometric(latest: float, rate: float, years: int = 8) -> list[float]:
+    """Y1..Y{years} (most-recent-first) growing backward at a constant `rate`
+    per year, so CAGR7(Y1, Y8) == `rate` exactly (and so does any other
+    sub-window's CAGR, since a pure geometric sequence has a constant growth
+    rate) — a convenient way to build fixtures with a known, exact CAGR.
+    """
+    return [round(latest / (1 + rate) ** k, 6) for k in range(years)]
+
+
+def _ue_value(series: pd.Series, universe: pd.DataFrame, symbol: str):
+    """Read one company's value out of a gate Series returned by
+    underestimated_passes(), by Symbol rather than by raw positional index.
+    """
+    idx = universe.index[universe["Symbol"] == symbol][0]
+    return series.loc[idx]
+
+
+# A "comfortable pass" baseline for every one of the 14 non-financial gates
+# (and, since gates 1-7 are shared, most of the financial ones too) — every
+# gate test below starts from this and perturbs exactly one field, so a
+# failure can be attributed to that one gate with confidence. Revenue/Net
+# grow at a clean, constant rate (so CAGR7 is exact and every year is "up",
+# satisfying the consistency gates too); NetWorth Y1/Y8 default flat (so
+# gate 12/F10's fresh-equity ratio clips to exactly 0%, always passing
+# regardless of the Net path a given test overrides); TTM/Prior TTM are
+# explicitly set above/below Y1 (gate 8/F8 need real deltas, not the
+# coincidental equal default make_universe_df otherwise gives every "rev"/
+# "net"-overriding fixture, which would make gate 8 spuriously fail).
+_UE_REV = _ue_geometric(2000.0, 0.15)  # CAGR7 = 15% > the 10% default
+_UE_NET = _ue_geometric(300.0, 0.20)  # CAGR7 = 20% > the 12% default
+_UE_PASS_OVERRIDES = {
+    "rev": _UE_REV,
+    "net": _UE_NET,
+    "rev_ttm": _UE_REV[0] * 1.05,
+    "rev_prior_ttm": _UE_REV[0] * 0.95,
+    "net_ttm": _UE_NET[0] * 1.05,
+    "net_prior_ttm": _UE_NET[0] * 0.95,
+}
+
+
+def test_underestimated_mcap_floor_gate_inclusive_and_fails_below():
+    universe = make_universe_df([
+        {"Symbol": "LOW", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "market_cap": 499.0},
+        {"Symbol": "EXACT", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "market_cap": 500.0},
+    ])
+    gates = underestimated_passes(universe, {})
+    assert _ue_value(gates["nonfin"]["mcap_floor"], universe, "LOW") == False  # noqa: E712
+    assert _ue_value(gates["nonfin"]["mcap_floor"], universe, "EXACT") == True  # noqa: E712 (inclusive >=)
+    assert _ue_value(gates["nonfin_combined"], universe, "EXACT") == True  # noqa: E712
+    assert _ue_value(gates["nonfin_combined"], universe, "LOW") == False  # noqa: E712
+
+
+def test_underestimated_history_window_gate_is_na_not_false_when_y8_missing():
+    rev_short = _UE_PASS_OVERRIDES["rev"][:7] + [float("nan")]
+    universe = make_universe_df([
+        {"Symbol": "SHORT", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "rev": rev_short},
+    ])
+    gates = underestimated_passes(universe, {})
+    assert pd.isna(_ue_value(gates["nonfin"]["history_window"], universe, "SHORT"))
+    assert pd.isna(_ue_value(gates["nonfin"]["rev_growth"], universe, "SHORT"))  # CAGR7(Rev) also NaN
+
+
+def test_underestimated_combined_verdict_is_na_when_window_incomplete_and_nothing_else_fails():
+    rev_short = _UE_PASS_OVERRIDES["rev"][:7] + [float("nan")]
+    net_short = _UE_PASS_OVERRIDES["net"][:7] + [float("nan")]
+    universe = make_universe_df([
+        {"Symbol": "SHORT", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "rev": rev_short, "net": net_short},
+    ])
+    gates = underestimated_passes(universe, {})
+    assert pd.isna(_ue_value(gates["nonfin_combined"], universe, "SHORT"))
+
+
+def test_underestimated_growth_gates_fail_below_threshold():
+    universe = make_universe_df([
+        {"Symbol": "SLOWREV", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "rev": _ue_geometric(2000.0, 0.05)},
+        {"Symbol": "SLOWNET", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "net": _ue_geometric(300.0, 0.05)},
+    ])
+    gates = underestimated_passes(universe, {})
+    assert _ue_value(gates["nonfin"]["rev_growth"], universe, "SLOWREV") == False  # noqa: E712
+    assert _ue_value(gates["nonfin"]["net_growth"], universe, "SLOWNET") == False  # noqa: E712
+
+
+def test_underestimated_consistency_gates_count_up_years():
+    dippy_rev = [1000.0, 1100.0, 900.0, 1200.0, 800.0, 1300.0, 700.0, 1400.0]  # 3 of 7 up -> fails (< 5)
+    gappy_rev = [1000.0, 1100.0, float("nan"), 1200.0, 800.0, 1300.0, 700.0, 1400.0]
+    dippy_net = [100.0, 110.0, 120.0, 130.0, 140.0, 90.0, 80.0, 70.0]  # 3 of 7 up -> fails (< 4)
+    universe = make_universe_df([
+        {"Symbol": "DIPPYREV", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "rev": dippy_rev},
+        {"Symbol": "STEADY", "Industry": "Ind X", **_UE_PASS_OVERRIDES},  # baseline: 7 of 7 up
+        {"Symbol": "GAPPYREV", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "rev": gappy_rev},
+        {"Symbol": "DIPPYNET", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "net": dippy_net},
+    ])
+    gates = underestimated_passes(universe, {})
+    assert _ue_value(gates["nonfin"]["rev_consistency"], universe, "DIPPYREV") == False  # noqa: E712
+    assert _ue_value(gates["nonfin"]["rev_consistency"], universe, "STEADY") == True  # noqa: E712
+    assert pd.isna(_ue_value(gates["nonfin"]["rev_consistency"], universe, "GAPPYREV"))
+    assert _ue_value(gates["nonfin"]["profit_consistency"], universe, "DIPPYNET") == False  # noqa: E712
+
+
+def test_underestimated_always_profitable_gate_checks_only_y1_to_y7():
+    net_losing_y3 = list(_UE_NET)
+    net_losing_y3[2] = -5.0  # a Y3 loss, inside the gate's own 7-year window
+    net_losing_y8_only = list(_UE_NET)
+    net_losing_y8_only[7] = -5.0  # Y8 is outside gate 6's window (Y1..Y7 only)
+    universe = make_universe_df([
+        {"Symbol": "LOSSY3", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "net": net_losing_y3},
+        {"Symbol": "LOSSY8", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "net": net_losing_y8_only},
+    ])
+    gates = underestimated_passes(universe, {})
+    assert _ue_value(gates["nonfin"]["always_profitable"], universe, "LOSSY3") == False  # noqa: E712
+    assert _ue_value(gates["nonfin"]["always_profitable"], universe, "LOSSY8") == True  # noqa: E712
+
+
+def test_underestimated_growth_not_stalled_gate_fails_when_prior_net_not_positive():
+    universe = make_universe_df([
+        {"Symbol": "OK", "Industry": "Ind X", **_UE_PASS_OVERRIDES},
+        {"Symbol": "STALLED", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "net_ttm": 50.0, "net_prior_ttm": 100.0},
+        # Loss-making a year ago: decided with the user to be a definite
+        # FAIL (not pd.NA), since the data to evaluate the precondition exists.
+        {"Symbol": "TURNAROUND", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "net_prior_ttm": -10.0},
+    ])
+    gates = underestimated_passes(universe, {})
+    assert _ue_value(gates["nonfin"]["growth_not_stalled"], universe, "OK") == True  # noqa: E712
+    assert _ue_value(gates["nonfin"]["growth_not_stalled"], universe, "STALLED") == False  # noqa: E712
+    assert _ue_value(gates["nonfin"]["growth_not_stalled"], universe, "TURNAROUND") is False
+
+
+def test_underestimated_cash_backing_gate_inclusive_threshold():
+    universe = make_universe_df([
+        {"Symbol": "OK", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "vantage_cfo": [70.0] * 10, "net": [100.0] * 8},
+        {"Symbol": "LOW", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "vantage_cfo": [69.0] * 10, "net": [100.0] * 8},
+    ])
+    gates = underestimated_passes(universe, {})
+    assert _ue_value(gates["nonfin"]["cash_backing"], universe, "OK") == True  # noqa: E712 (ratio exactly 0.70)
+    assert _ue_value(gates["nonfin"]["cash_backing"], universe, "LOW") == False  # noqa: E712
+
+
+def test_underestimated_roce_gate_uses_7_year_median():
+    universe = make_universe_df([
+        {
+            "Symbol": "OK", "Industry": "Ind X", **_UE_PASS_OVERRIDES,
+            "ROCEExCash": [25.0, 25.0, 25.0, 25.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0],  # median Y1-Y7 = 25
+        },
+        {"Symbol": "LOW", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "ROCEExCash": [10.0] * 10},
+    ])
+    gates = underestimated_passes(universe, {})
+    assert _ue_value(gates["nonfin"]["roce"], universe, "OK") == True  # noqa: E712
+    assert _ue_value(gates["nonfin"]["roce"], universe, "LOW") == False  # noqa: E712
+
+
+def test_underestimated_low_debt_gate_inclusive_multiple_of_networth():
+    universe = make_universe_df([
+        {"Symbol": "OK", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "debt_equity": 100.0},  # exactly 1.0x
+        {"Symbol": "HIGH", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "debt_equity": 100.01},
+    ])
+    gates = underestimated_passes(universe, {})
+    assert _ue_value(gates["nonfin"]["low_debt"], universe, "OK") == True  # noqa: E712 (inclusive <=)
+    assert _ue_value(gates["nonfin"]["low_debt"], universe, "HIGH") == False  # noqa: E712
+
+
+def test_underestimated_fresh_equity_gate_with_and_without_equity_raise():
+    universe = make_universe_df([
+        # NetWorth grew by exactly Σ Net Y1..Y7 (700) -> 0% fresh equity.
+        {
+            "Symbol": "RETAINED", "Industry": "Ind X", **_UE_PASS_OVERRIDES,
+            "net_worth_y1": 1700.0, "net_worth_y8": 1000.0, "net": [100.0] * 8,
+        },
+        # Grew by 1000, only 700 from profit -> 300/2000 = 15% <= the 20% default.
+        {
+            "Symbol": "RAISED", "Industry": "Ind X", **_UE_PASS_OVERRIDES,
+            "net_worth_y1": 2000.0, "net_worth_y8": 1000.0, "net": [100.0] * 8,
+        },
+        # Grew by 1500, only 700 from profit -> 800/2500 = 32% > 20%.
+        {
+            "Symbol": "RAISEDALOT", "Industry": "Ind X", **_UE_PASS_OVERRIDES,
+            "net_worth_y1": 2500.0, "net_worth_y8": 1000.0, "net": [100.0] * 8,
+        },
+    ])
+    gates = underestimated_passes(universe, {})
+    assert _ue_value(gates["nonfin"]["fresh_equity_nonfin"], universe, "RETAINED") == True  # noqa: E712
+    assert _ue_value(gates["nonfin"]["fresh_equity_nonfin"], universe, "RAISED") == True  # noqa: E712
+    assert _ue_value(gates["nonfin"]["fresh_equity_nonfin"], universe, "RAISEDALOT") == False  # noqa: E712
+
+
+def test_underestimated_cyclical_peak_gate_uses_10_year_opm_median():
+    universe = make_universe_df([
+        {
+            "Symbol": "NORMAL", "Industry": "Ind X", **_UE_PASS_OVERRIDES,
+            "OPM": [20.0] * 10, "rev_ttm": 1000.0, "exp_ttm": 780.0,  # TTM OPM 22% <= 1.3x20% = 26%
+        },
+        {
+            "Symbol": "PEAK", "Industry": "Ind X", **_UE_PASS_OVERRIDES,
+            "OPM": [20.0] * 10, "rev_ttm": 1000.0, "exp_ttm": 700.0,  # TTM OPM 30% > 26%
+        },
+    ])
+    gates = underestimated_passes(universe, {})
+    assert _ue_value(gates["nonfin"]["cyclical_multiple"], universe, "NORMAL") == True  # noqa: E712
+    assert _ue_value(gates["nonfin"]["cyclical_multiple"], universe, "PEAK") == False  # noqa: E712
+
+
+def test_underestimated_one_off_gate_fails_denominator_non_positive_not_na():
+    universe = make_universe_df([
+        {"Symbol": "OK", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "op_y1": 150.0, "oi_y1": 20.0},  # 11.76%
+        {"Symbol": "ONEOFF", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "op_y1": 50.0, "oi_y1": 40.0},  # 44.4%
+        # The spec's one explicit exception to the house NA convention.
+        {"Symbol": "NEGDENOM", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "op_y1": -50.0, "oi_y1": 20.0},
+    ])
+    gates = underestimated_passes(universe, {})
+    assert _ue_value(gates["nonfin"]["one_off"], universe, "OK") == True  # noqa: E712
+    assert _ue_value(gates["nonfin"]["one_off"], universe, "ONEOFF") == False  # noqa: E712
+    assert _ue_value(gates["nonfin"]["one_off"], universe, "NEGDENOM") is False
+
+
+def test_underestimated_financial_track_skips_nonfinancial_only_gates():
+    universe = make_universe_df([
+        {
+            "Symbol": "BANK", "Industry": "Ind X", "sector": "Financial Services", **_UE_PASS_OVERRIDES,
+            "debt_equity": 500.0,  # would fail gate 11 if it applied to financials -- it doesn't
+            "ROE": [15.0] * 10,
+        },
+    ])
+    gates = underestimated_passes(universe, {})
+    assert "low_debt" not in gates["fin"]
+    assert "roce" not in gates["fin"]
+    assert "cash_backing" not in gates["fin"]
+    assert _ue_value(gates["fin"]["roe"], universe, "BANK") == True  # noqa: E712
+    assert _ue_value(gates["fin_combined"], universe, "BANK") == True  # noqa: E712
+
+    result = evaluate_screens_for_company(universe, "BANK", _default_overrides())
+    ue_row = result[result["Filter"] == "Underestimated"].iloc[0]
+    assert ue_row["Passes"] == True  # noqa: E712
+
+
+def test_cagr_series_matches_cagr_pct_elementwise():
+    latest = pd.Series([1000.0, 500.0, float("nan")])
+    base = pd.Series([500.0, 1000.0, 100.0])
+
+    result = cagr_series(latest, base, 7)
+
+    expected = [_cagr_pct(1000.0, 500.0, 7), _cagr_pct(500.0, 1000.0, 7), _cagr_pct(float("nan"), 100.0, 7)]
+    for r, e in zip(result, expected):
+        if pd.isna(e):
+            assert pd.isna(r)
+        else:
+            assert r == pytest.approx(e)
+
+
+def test_underestimated_ranking_peg_uses_lower_of_7y_and_3y_growth():
+    # Net 7Y CAGR (Y1 vs Y8) is higher than the 3Y figure (Y1 vs Y4) -> PEG
+    # should use the lower (3Y) growth, not the 7Y one.
+    net_path = [300.0, 280.0, 260.0, 200.0, 180.0, 150.0, 120.0, 100.0]
+    universe = make_universe_df([
+        {"Symbol": "DIVERGENT", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "net": net_path, "market_cap": 1000.0},
+    ])
+
+    nonfin_frame, _fin_frame = underestimated_ranking(universe, {})
+
+    assert "DIVERGENT" in list(nonfin_frame["Symbol"])
+    row = nonfin_frame[nonfin_frame["Symbol"] == "DIVERGENT"].iloc[0]
+    net_ttm = universe.loc[universe["Symbol"] == "DIVERGENT", "Net TTM (Cr)"].iloc[0]
+    own_pe = 1000.0 / net_ttm
+    cagr7 = _cagr_pct(300.0, 100.0, 7)
+    cagr3 = _cagr_pct(300.0, 200.0, 3)
+    expected_growth = min(cagr7, cagr3)
+    assert cagr3 < cagr7  # confirms this fixture actually exercises the "lower of the two" rule
+    assert row["PEG"] == pytest.approx(own_pe / expected_growth, rel=1e-3)
+
+
+def test_underestimated_ranking_nan_peg_ranks_last():
+    # A recent-3-year dip (Y1 < Y4) even though the 7-year trend and every
+    # gate still pass -> Growth for PEG is <= 0 -> PEG is NaN (per the spec's
+    # own rule), yet the company still appears in the ranking.
+    net_path = [170.0, 180.0, 190.0, 200.0, 160.0, 140.0, 120.0, 70.0]
+    universe = make_universe_df([
+        {"Symbol": "CHEAP", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "market_cap": 500.0},
+        {"Symbol": "PRICEY", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "market_cap": 5000.0},
+        {"Symbol": "NOPEG", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "net": net_path, "market_cap": 1000.0},
+    ])
+
+    nonfin_frame, _fin_frame = underestimated_ranking(universe, {})
+
+    assert set(nonfin_frame["Symbol"]) == {"CHEAP", "PRICEY", "NOPEG"}
+    nopeg_row = nonfin_frame[nonfin_frame["Symbol"] == "NOPEG"].iloc[0]
+    assert pd.isna(nopeg_row["PEG"])
+    assert nopeg_row["Rank"] == nonfin_frame["Rank"].max()
+
+
+def test_underestimated_ranking_restricts_each_table_to_its_own_sector():
+    # The comfortable-pass baseline happens to clear every financial-track
+    # gate too (gates 1-7 are shared, and the flat NetWorth/ROE defaults
+    # satisfy F8/F9/F10) -- but this company's Sector is non-financial, so
+    # it must appear only in the Non-financials table, never in Financials.
+    universe = make_universe_df([
+        {"Symbol": "NONFIN", "Industry": "Ind X", **_UE_PASS_OVERRIDES},
+        {"Symbol": "BANK", "Industry": "Ind X", "sector": "Financial Services", **_UE_PASS_OVERRIDES},
+    ])
+
+    nonfin_frame, fin_frame = underestimated_ranking(universe, {})
+
+    assert "NONFIN" in list(nonfin_frame["Symbol"])
+    assert "NONFIN" not in list(fin_frame["Symbol"])
+    assert "BANK" in list(fin_frame["Symbol"])
+    assert "BANK" not in list(nonfin_frame["Symbol"])
+
+
+def test_peer_median_with_fallback_returns_nan_when_value_missing_everywhere():
+    # Even the Sector-level fallback has no data to work with -- the
+    # degenerate case peer_median_with_fallback must still survive without
+    # crashing or returning a bogus value. (In practice this can't happen
+    # for an actual Underestimated survivor — gate 8/F8 already force a
+    # positive Net TTM, and gate F10 already forces a positive NetWorth Y1,
+    # before a company can reach the ranking step at all — but the helper
+    # itself must still degrade gracefully for a column with no data.)
+    universe = pd.DataFrame([
+        {"Symbol": "ONLY", "Basic Industry": "BI", "Industry": "IND", "Sector": "SEC", "_Value": float("nan")},
+    ])
+
+    result = peer_median_with_fallback(universe, "_Value", min_companies=5)
+
+    assert pd.isna(result.iloc[0])
+
+
+def test_peer_median_with_fallback_cascades_through_three_levels():
+    rows = []
+    for i in range(6):  # BI1 alone has 6 peers (>= 5) -> uses its own Basic Industry median
+        rows.append({"Symbol": f"BI1_{i}", "Basic Industry": "BI1", "Industry": "IND1", "Sector": "SEC1", "_Value": 10.0 + i})
+    for i in range(3):  # BI2A (3) + BI2B (3) share IND2 (6) -> BI2A falls to the Industry median
+        rows.append({"Symbol": f"BI2A_{i}", "Basic Industry": "BI2A", "Industry": "IND2", "Sector": "SEC2", "_Value": 20.0 + i})
+    for i in range(3):
+        rows.append({"Symbol": f"BI2B_{i}", "Basic Industry": "BI2B", "Industry": "IND2", "Sector": "SEC2", "_Value": 30.0 + i})
+    for i in range(3):  # BI3/IND3 (3 each) but SEC3 = IND3 + IND4 (6) -> falls all the way to Sector
+        rows.append({"Symbol": f"BI3_{i}", "Basic Industry": "BI3", "Industry": "IND3", "Sector": "SEC3", "_Value": 40.0 + i})
+    for i in range(3):
+        rows.append({"Symbol": f"BI4_{i}", "Basic Industry": "BI4", "Industry": "IND4", "Sector": "SEC3", "_Value": 50.0 + i})
+    universe = pd.DataFrame(rows)
+
+    result = peer_median_with_fallback(universe, "_Value", min_companies=5)
+
+    assert result[universe["Symbol"] == "BI1_0"].iloc[0] == pytest.approx(pd.Series([10.0, 11.0, 12.0, 13.0, 14.0, 15.0]).median())
+    ind2_median = pd.Series([20.0, 21.0, 22.0, 30.0, 31.0, 32.0]).median()
+    assert result[universe["Symbol"] == "BI2A_0"].iloc[0] == pytest.approx(ind2_median)
+    sec3_median = pd.Series([40.0, 41.0, 42.0, 50.0, 51.0, 52.0]).median()
+    assert result[universe["Symbol"] == "BI3_0"].iloc[0] == pytest.approx(sec3_median)
+
+
+def test_underestimated_funnel_counts_decrease_monotonically_and_split_by_track():
+    universe = make_universe_df([
+        {"Symbol": "PASSNONFIN", "Industry": "Ind X", **_UE_PASS_OVERRIDES},
+        {"Symbol": "FAILMCAP", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "market_cap": 1.0},
+        {"Symbol": "BANK", "Industry": "Ind X", "sector": "Financial Services", **_UE_PASS_OVERRIDES, "ROE": [15.0] * 10},
+    ])
+
+    funnel = underestimated_funnel(universe, {})
+
+    mcap_row = funnel[funnel["Gate"].str.contains("Market Cap floor")].iloc[0]
+    assert mcap_row["Non-financials remaining"] == 1  # PASSNONFIN only; FAILMCAP dropped at gate 1
+    assert mcap_row["Financials remaining"] == 1  # BANK, the only financial-track company
+
+    one_off_row = funnel[funnel["Gate"].str.contains("Not a one-off")].iloc[0]
+    assert one_off_row["Non-financials remaining"] == 1
+    assert pd.isna(one_off_row["Financials remaining"])  # gate 14 doesn't apply to financials
+
+    f10_row = funnel[funnel["Gate"].str.contains("F10")].iloc[0]
+    assert f10_row["Financials remaining"] == 1
+    assert pd.isna(f10_row["Non-financials remaining"])  # F10 doesn't apply to non-financials
+
+
+def test_evaluate_screens_for_company_underestimated_names_first_failing_gate():
+    # Gates 1 (Market Cap) and 11 (Low debt) both fail; gate 1 comes first in
+    # NONFIN_GATE_ORDER, so it -- not gate 11 -- should be named.
+    universe = make_universe_df([
+        {"Symbol": "DOUBLEFAIL", "Industry": "Ind X", **_UE_PASS_OVERRIDES, "market_cap": 1.0, "debt_equity": 500.0},
+    ])
+
+    result = evaluate_screens_for_company(universe, "DOUBLEFAIL", _default_overrides())
+
+    ue_row = result[result["Filter"] == "Underestimated"].iloc[0]
+    assert ue_row["Passes"] == False  # noqa: E712
+    assert "Market Cap floor" in ue_row["Detail"]
+    assert "Low debt" not in ue_row["Detail"]
+
+
+def test_portfolio_screen_overlay_includes_underestimated_column():
+    universe = make_universe_df([{"Symbol": "HOLDING", "Industry": "Ind X", **_UE_PASS_OVERRIDES}])
+    holdings = pd.DataFrame({"Symbol": ["HOLDING"]})
+
+    overlay = portfolio_screen_overlay(universe, holdings, _default_overrides())
+
+    assert "Underestimated" in overlay.columns
+    assert overlay.iloc[0]["Underestimated"] == True  # noqa: E712
 
 
 # --- macro_trend_frame ---------------------------------------------------------

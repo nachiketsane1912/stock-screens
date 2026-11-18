@@ -5,6 +5,7 @@ import pandas as pd
 import streamlit as st
 
 from charts import render_histogram_chart, render_scatter_chart
+from layout import section
 from data_loader import (
     MOAT_METRIC_CONFIG,
     QUALITY_METRIC_OPTIONS,
@@ -13,6 +14,7 @@ from data_loader import (
     VIJAY_MALIK_PRO_CHECKS,
     and_tri_state,
     build_universe_cache,
+    company_market_share_summary,
     compute_universe_screens,
     industry_metric_thresholds,
     industry_scalar_thresholds,
@@ -28,6 +30,11 @@ from data_loader import (
     relative_valuation_scatter_frame,
     save_universe_cache,
     scalar_metric_passes,
+    underestimated_funnel,
+    underestimated_passes,
+    underestimated_ranking,
+    UNDERESTIMATED_CHECKS,
+    UNDERESTIMATED_FIN_CHECKS,
     vantage_metrics,
     vijay_malik_passes,
     vijay_malik_pro_passes,
@@ -335,8 +342,11 @@ def render_ccp_tab(universe: pd.DataFrame) -> None:
         ("Regular ROCE", and_tri_state(roce_passes, growth_passes), "ROCE"),
         ("Nalanda's F", and_tri_state(ex_cash_passes, growth_passes), "ROCEExCash"),
     ]
-    for label, passes, roce_row in lists:
-        st.markdown(f"#### {label}")
+    for i, (label, passes, roce_row) in enumerate(lists):
+        if i:
+            section(label)
+        else:
+            st.subheader(label)
         passing = universe[passes == True].copy()  # noqa: E712 (NA/False must not match)
         if search:
             mask = passing["Symbol"].str.contains(search, case=False, na=False) | passing[
@@ -360,7 +370,6 @@ def render_ccp_tab(universe: pd.DataFrame) -> None:
             column_config={c: st.column_config.NumberColumn(format="%.2f%%") for c in percent_cols},
         )
         drill_through(event, passing)
-        st.divider()
 
 
 def render_vijay_malik_tab(universe: pd.DataFrame) -> None:
@@ -432,7 +441,7 @@ def render_vijay_malik_tab(universe: pd.DataFrame) -> None:
     )
     drill_through(event, passing)
 
-    st.markdown("**Industry-relative growth cutoffs**")
+    section("Industry-relative growth cutoffs")
     st.caption(
         "A separate calculation: Sales CAGR and Net Profit CAGR use each company's own industry's "
         "75th-percentile CAGR instead of the fixed sliders above, falling back to those same sliders' "
@@ -575,7 +584,7 @@ def render_vijay_malik_pro_tab(universe: pd.DataFrame) -> None:
     )
     drill_through(event, filtered)
 
-    st.markdown("**Industry-relative growth cutoffs**")
+    section("Industry-relative growth cutoffs")
     st.caption(
         "A separate calculation: Sales CAGR and Net Profit CAGR use each company's own industry's "
         "75th-percentile CAGR instead of the fixed thresholds above, falling back to those same values "
@@ -661,8 +670,11 @@ def render_net_net_tab(universe: pd.DataFrame) -> None:
         ("Full Current Assets", "NCAV Latest (Cr)"),
         ("Cash + Inventory + Receivables", "NCAVCashInvRec Latest (Cr)"),
     ]
-    for label, ncav_col in lists:
-        st.markdown(f"#### {label}")
+    for i, (label, ncav_col) in enumerate(lists):
+        if i:
+            section(label)
+        else:
+            st.subheader(label)
         combined = and_tri_state(net_net_passes(universe, ncav_col), mcap_floor_passes)
         passing = universe[combined == True].copy()  # noqa: E712 (NA/False must not match)
         passing["Discount to NCAV (%)"] = (
@@ -697,7 +709,6 @@ def render_net_net_tab(universe: pd.DataFrame) -> None:
             },
         )
         drill_through(event, passing)
-        st.divider()
 
 
 def render_vantage_tab(universe: pd.DataFrame) -> None:
@@ -801,8 +812,11 @@ def render_magic_formula_tab(universe: pd.DataFrame) -> None:
         ("Plain WC", "MagicROC Latest (%)"),
         ("Ex Cash", "MagicROCExCash Latest (%)"),
     ]
-    for label, roc_column in lists:
-        st.markdown(f"#### {label}")
+    for i, (label, roc_column) in enumerate(lists):
+        if i:
+            section(label)
+        else:
+            st.subheader(label)
         ranked = magic_formula_ranking(universe, roc_column, min_market_cap)
         st.caption(f"Top 10 of **{len(ranked)}** eligible companies")
 
@@ -828,7 +842,6 @@ def render_magic_formula_tab(universe: pd.DataFrame) -> None:
             },
         )
         drill_through(event, top10)
-        st.divider()
 
 
 def render_relative_valuation_tab(universe: pd.DataFrame) -> None:
@@ -901,6 +914,205 @@ def render_relative_valuation_tab(universe: pd.DataFrame) -> None:
     drill_through(event, passing)
 
 
+def render_market_share_tab(universe: pd.DataFrame) -> None:
+    """Market Share tab: two lists — Growing and Declining — flagging
+    companies whose revenue share of their own Basic Industry has moved by
+    more than a fixed pp bar over the last 3-years-vs-prior-3-years window
+    (same window as the Industries page's market share movements). Unlike
+    Moats/Relative Valuation, the threshold here is a flat pp number, not an
+    industry percentile — Share Δ is already industry-relative by
+    construction (a share of that company's own group's revenue), so a flat
+    bar is the right lens, same reasoning CCP/Vijay Malik/Net-Net use for
+    their own fixed thresholds.
+    """
+    st.subheader("Market Share")
+    st.caption(
+        "Within each company's own Basic Industry — the tightest, truest peer group of the 4 classification "
+        "levels — Share Δ (pp) is the median of its own revenue share across the last 3 fiscal years minus "
+        "the median across the 3 years before that. Two independent lists, each with its own threshold."
+    )
+
+    col1, col2 = st.columns(2)
+    growing_threshold = col1.number_input(
+        "Growing: Share Δ above (pp)", value=1.0, step=0.5, key="market_share_growing_threshold"
+    )
+    declining_threshold = col2.number_input(
+        "Declining: Share Δ below (pp)", value=-1.0, step=0.5, key="market_share_declining_threshold"
+    )
+
+    # Shadow-copy into plain keys, same fix as every other screen's controls,
+    # so Data Explorer's Filters section and Portfolio's screen overlay/Market
+    # share section read the current setting reliably.
+    st.session_state["market_share_growing_threshold_saved"] = growing_threshold
+    st.session_state["market_share_declining_threshold_saved"] = declining_threshold
+
+    summary = company_market_share_summary(universe)
+    search = st.text_input("Search by symbol or Basic Industry", key="market_share_search")
+
+    lists = [
+        ("Growing", scalar_metric_passes(summary["Share Δ (pp)"], growing_threshold, "higher"), False),
+        ("Declining", scalar_metric_passes(summary["Share Δ (pp)"], declining_threshold, "lower"), True),
+    ]
+    for i, (label, passes, ascending) in enumerate(lists):
+        if i:
+            section(label)
+        else:
+            st.subheader(label)
+        subset = summary[passes == True].sort_values("Share Δ (pp)", ascending=ascending)  # noqa: E712
+        if search:
+            mask = subset["Symbol"].str.contains(search, case=False, na=False) | subset[
+                "Basic Industry"
+            ].str.contains(search, case=False, na=False)
+            subset = subset[mask]
+
+        st.caption(f"**{len(subset)}** of {len(summary)} companies with reliable peer data")
+
+        event = st.dataframe(
+            subset,
+            use_container_width=True,
+            hide_index=True,
+            on_select="rerun",
+            selection_mode="single-row",
+            key=f"market_share_{label}_table",
+            column_config={
+                "Current Share (%)": st.column_config.NumberColumn(format="%.2f%%"),
+                "Share Δ (pp)": st.column_config.NumberColumn(format="%.2f"),
+            },
+        )
+        drill_through(event, subset)
+
+
+def render_underestimated_tab(universe: pd.DataFrame) -> None:
+    """Underestimated tab (SPEC - Underestimated screen.md): gated, then
+    ranked — every one of 14 (non-financial) or 7-shared+3 (financial) gates
+    must pass before a company is ranked by cheapness. There's no 0-N score
+    here, unlike every other multi-check tab, so this follows render_ccp_tab's
+    shape (plain sliders/number_inputs, no industry-percentile toggle —
+    every threshold is a fixed, manual bar by design), not
+    render_vijay_malik_pro_tab's (which has a score to rank by).
+    """
+    st.subheader("Underestimated")
+    st.caption(
+        "Finds companies growing consistently, with real (cash-backed) growth, that the market hasn't "
+        "re-rated yet. Every gate below must pass — low P/E alone isn't the goal — then survivors are "
+        "ranked by cheapness (PEG and P/E or P/B relative to industry peers). Strict 7-year window: a "
+        "company without the full history fails outright, with no shorter fallback. Separate, weaker "
+        "rules for Financial Services (banks, NBFCs, capital markets, insurers, fintech)."
+    )
+
+    thresholds: dict = {}
+    with st.expander("Configure thresholds"):
+        st.markdown("**Non-financials** (gates 1–7 below are shared with the financial track)")
+        for check in UNDERESTIMATED_CHECKS:
+            key = check["key"]
+            label_col, control_col = st.columns([2, 5])
+            label_col.markdown(f"**{check['label']}**")
+            if check["unit"] == "%":
+                value = control_col.slider(
+                    "Threshold (%)", min_value=0, max_value=100, value=int(check["default"]),
+                    key=f"underestimated_{key}", label_visibility="collapsed",
+                )
+            elif key in ("rev_consistency", "profit_consistency"):
+                value = control_col.slider(
+                    "Years up (of 7)", min_value=0, max_value=7, value=int(check["default"]),
+                    key=f"underestimated_{key}", label_visibility="collapsed",
+                )
+            elif check["unit"] == "Cr":
+                value = control_col.number_input(
+                    "Threshold (₹ Cr)", value=float(check["default"]), step=10.0,
+                    key=f"underestimated_{key}", label_visibility="collapsed",
+                )
+            else:  # "x" multiples: cash_backing, low_debt, cyclical_multiple
+                value = control_col.number_input(
+                    "Threshold (x)", value=float(check["default"]), step=0.05,
+                    key=f"underestimated_{key}", label_visibility="collapsed",
+                )
+            thresholds[key] = float(value)
+            st.session_state[f"underestimated_{key}_saved"] = thresholds[key]
+
+        st.markdown("**Financials only**")
+        for check in UNDERESTIMATED_FIN_CHECKS:
+            key = check["key"]
+            label_col, control_col = st.columns([2, 5])
+            label_col.markdown(f"**{check['label']}**")
+            value = control_col.slider(
+                "Threshold (%)", min_value=0, max_value=100, value=int(check["default"]),
+                key=f"underestimated_{key}", label_visibility="collapsed",
+            )
+            thresholds[key] = float(value)
+            st.session_state[f"underestimated_{key}_saved"] = thresholds[key]
+
+    section("Funnel")
+    st.caption("Companies remaining after each gate, per track — shows which rule is doing the cutting.")
+    funnel = underestimated_funnel(universe, thresholds)
+    st.dataframe(funnel, use_container_width=True, hide_index=True)
+
+    nonfin_frame, fin_frame = underestimated_ranking(universe, thresholds)
+    search = st.text_input("Search by symbol or Basic Industry", key="underestimated_search")
+
+    def _filtered(frame: pd.DataFrame) -> pd.DataFrame:
+        if not search:
+            return frame
+        mask = frame["Symbol"].str.contains(search, case=False, na=False) | frame[
+            "Basic Industry"
+        ].str.contains(search, case=False, na=False)
+        return frame[mask]
+
+    flag_cols = ["Below peer median", "PEG ≤ 1"]
+
+    section("Non-financials")
+    filtered_nonfin = _filtered(nonfin_frame)
+    st.caption(f"**{len(filtered_nonfin)}** of {len(nonfin_frame)} gate survivors shown (of {len(universe)} companies)")
+    event = st.dataframe(
+        style_tri_state(filtered_nonfin, flag_cols),
+        use_container_width=True,
+        hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
+        key="underestimated_nonfin_table",
+        column_config={
+            "Market Cap (Cr)": st.column_config.NumberColumn(format="₹ %,.2f"),
+            "Rev 7Y CAGR (%)": st.column_config.NumberColumn(format="%.2f%%"),
+            "Net 7Y CAGR (%)": st.column_config.NumberColumn(format="%.2f%%"),
+            "ROCE ex-cash 7Y median (%)": st.column_config.NumberColumn(format="%.2f%%"),
+            "CFO/Net (%)": st.column_config.NumberColumn(format="%.2f%%"),
+            "Own P/E": st.column_config.NumberColumn(format="%.2f"),
+            "Relative P/E": st.column_config.NumberColumn(format="%.2f"),
+            "PEG": st.column_config.NumberColumn(format="%.2f"),
+            **tri_state_column_config(flag_cols),
+        },
+    )
+    drill_through(event, filtered_nonfin)
+
+    section("Financials")
+    st.caption(
+        "Weaker than the non-financial track: the workbook has no bad-loan, margin or capital-adequacy "
+        "data. Insurers are not well served by these rules."
+    )
+    filtered_fin = _filtered(fin_frame)
+    st.caption(f"**{len(filtered_fin)}** of {len(fin_frame)} gate survivors shown")
+    event2 = st.dataframe(
+        style_tri_state(filtered_fin, flag_cols),
+        use_container_width=True,
+        hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
+        key="underestimated_fin_table",
+        column_config={
+            "Market Cap (Cr)": st.column_config.NumberColumn(format="₹ %,.2f"),
+            "Rev 7Y CAGR (%)": st.column_config.NumberColumn(format="%.2f%%"),
+            "Net 7Y CAGR (%)": st.column_config.NumberColumn(format="%.2f%%"),
+            "ROE 7Y median (%)": st.column_config.NumberColumn(format="%.2f%%"),
+            "CFO/Net (%)": st.column_config.NumberColumn(format="%.2f%%"),
+            "Own P/B": st.column_config.NumberColumn(format="%.2f"),
+            "Relative P/B": st.column_config.NumberColumn(format="%.2f"),
+            "PEG": st.column_config.NumberColumn(format="%.2f"),
+            **tri_state_column_config(flag_cols),
+        },
+    )
+    drill_through(event2, filtered_fin)
+
+
 def render_insights_tab(universe: pd.DataFrame, sheets: dict) -> None:
     """Insights tab: two visualizations answering questions no single
     pass/fail screen can — where a company sits relative to peers on two
@@ -960,7 +1172,7 @@ def render_insights_tab(universe: pd.DataFrame, sheets: dict) -> None:
         "min_market_cap": st.session_state.get("relval_min_market_cap_saved", 0.0),
     }
 
-    st.markdown("#### Quality vs Valuation")
+    st.subheader("Quality vs Valuation")
     st.caption(
         "Every company's P/E against a quality metric of your choice, colored by whether it currently clears "
         "the Relative Valuation screen. Scoped to one industry at a time — coloring by Industry instead would "
@@ -999,9 +1211,7 @@ def render_insights_tab(universe: pd.DataFrame, sheets: dict) -> None:
             tooltip_fields=["Symbol", "Industry", "PE", quality_col, "Market Cap (Cr)"],
         )
 
-    st.divider()
-
-    st.markdown("#### Score distribution")
+    section("Score distribution")
     st.caption(
         "How selective the current thresholds are, and — if you have a Portfolio sheet — where your own "
         "holdings sit in that spread."
@@ -1045,11 +1255,13 @@ nalanda_configs = {k: v for k, v in MOAT_METRIC_CONFIG.items() if v["group"] == 
     tab_vantage,
     tab_magic_formula,
     tab_relative_valuation,
+    tab_market_share,
+    tab_underestimated,
     tab_insights,
 ) = st.tabs(
     [
         "SSGR", "Moats", "Nalanda's F", "CCP", "Vijay Malik", "Vijay Malik Pro", "Net-Net", "Vantage",
-        "Magic Formula", "Relative Valuation", "Insights",
+        "Magic Formula", "Relative Valuation", "Market Share", "Underestimated", "Insights",
     ]
 )
 
@@ -1109,6 +1321,12 @@ with tab_magic_formula:
 
 with tab_relative_valuation:
     render_relative_valuation_tab(universe)
+
+with tab_market_share:
+    render_market_share_tab(universe)
+
+with tab_underestimated:
+    render_underestimated_tab(universe)
 
 with tab_insights:
     render_insights_tab(universe, sheets)

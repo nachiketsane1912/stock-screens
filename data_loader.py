@@ -8,8 +8,10 @@ import os
 import re
 from functools import reduce
 
+import numpy as np
 import pandas as pd
 import streamlit as st
+from scipy.optimize import minimize
 
 RAW_FILE = "Raw data.xlsx"
 UNIVERSE_CACHE_FILE = "universe_cache.csv"
@@ -17,6 +19,7 @@ UNIVERSE_CACHE_FILE = "universe_cache.csv"
 WIDE_SHEETS = ("Quarter", "IS", "BS")
 COL_RE = re.compile(r"^([A-Za-z]+)-(.+)$")
 YEAR_RE = re.compile(r"(\d{2})$")
+INTERIM_PERIOD_RE = re.compile(r"H[12]$")
 
 # Net Profit ("Net") is reported in crores; NOS (BS) is an absolute share
 # count. 1 crore = 1e7, so this converts crores to rupees for EPS.
@@ -163,6 +166,20 @@ def _numeric_row(table: pd.DataFrame, name: str) -> pd.Series:
     if name not in table.index:
         return pd.Series(float("nan"), index=table.columns, dtype="float64")
     return pd.to_numeric(table.loc[name], errors="coerce")
+
+
+def _annual_flow_cols(columns) -> list:
+    """BS columns with any interim half-year column removed (a period label
+    ending in H1/H2, e.g. "27H1" — a company's half-year result pasted in
+    ahead of the full fiscal year closing). A point-in-time balance (Cash,
+    NOS, NB, Borr, ...) treats that column as a perfectly legitimate "latest
+    balance" and uses the unfiltered column list; a flow total for the
+    period (CFO, CFI, CFF) for half a year is not a smaller version of a
+    full year's, so those reads use this filtered list instead and fall back
+    to the last complete annual column until the real one replaces the
+    interim column.
+    """
+    return [c for c in columns if not INTERIM_PERIOD_RE.search(str(c))]
 
 
 def add_derived_metrics(table: pd.DataFrame, shares_by_year: dict[str, float]) -> pd.DataFrame:
@@ -464,6 +481,16 @@ def _cagr_pct(latest: float, base: float, years: float) -> float:
     return round(((latest / base) ** (1 / years) - 1) * 100, 2)
 
 
+def cagr_series(latest: pd.Series, base: pd.Series, years: float) -> pd.Series:
+    """Elementwise _cagr_pct over two aligned Series — the vectorized form
+    used by screens (like Underestimated) that need a CAGR% column across
+    the whole universe rather than one row of a single company's table.
+    """
+    return pd.Series(
+        [_cagr_pct(l, b, years) for l, b in zip(latest, base)], index=latest.index, dtype="float64"
+    )
+
+
 def build_cagr_table(
     table: pd.DataFrame, metrics: list[str], windows: tuple[int, ...], periods_per_year: int, unit_suffix: str
 ) -> pd.DataFrame:
@@ -640,6 +667,14 @@ def build_universe_cache(
     (Rev, Exp, OP, OI, Dep, PBT, Net) plus `Borr Y1..Y10 (Cr)` (a BS row) — for
     the Macro page's bottom-up universe rollup, which sums these across every
     company per year rather than reading one company's own value.
+    For the Underestimated screen: `Rev/Net/Exp TTM (Cr)` (free — `TTM` is
+    already a column on `income_statement` via `add_ttm_column`, just never
+    read into the cache before), `Rev/Net Prior TTM (Cr)` (the 4 quarters
+    before the TTM window, summed the same `sum(min_count=4)` way — NaN if
+    the company has fewer than 8 quarterly columns), `NetWorth Y1 (Cr)` /
+    `NetWorth Y8 (Cr)` (the row `add_capex_and_ratios` already computes,
+    narrowly cached at just the two years this screen's fresh-equity gate
+    needs) and `OI Y1 (Cr)` (the raw sheet row, latest year only).
     """
     rows_needed = {config["row"] for config in MOAT_METRIC_CONFIG.values()} | CCP_EXTRA_CACHE_ROWS
     symbols = sheets["Industry"]["Symbol"].dropna().unique()
@@ -650,8 +685,10 @@ def build_universe_cache(
         screen = view["ssgr_screen"]
         income_statement = view["income_statement"]
         balance_sheet = view["balance_sheet"]
+        quarterly = view["quarterly"]
         annual_cols = [c for c in income_statement.columns if c != "TTM"]
         annual_bs_cols = list(balance_sheet.columns)
+        annual_bs_flow_cols = _annual_flow_cols(annual_bs_cols)
 
         row = {
             "Symbol": symbol,
@@ -665,8 +702,8 @@ def build_universe_cache(
             "Net 10Y CAGR (%)": view["cagr"].loc["Net", "10Y"] if "Net" in view["cagr"].index else float("nan"),
             "DebtEquity Latest (%)": income_statement.loc["DebtEquity", annual_cols[0]]
             if "DebtEquity" in income_statement.index and annual_cols else float("nan"),
-            "CFO Latest (Cr)": balance_sheet.loc["CFO", annual_bs_cols[0]]
-            if "CFO" in balance_sheet.index and annual_bs_cols else float("nan"),
+            "CFO Latest (Cr)": balance_sheet.loc["CFO", annual_bs_flow_cols[0]]
+            if "CFO" in balance_sheet.index and annual_bs_flow_cols else float("nan"),
             "NCAV Latest (Cr)": income_statement.loc["NCAV", annual_cols[0]]
             if "NCAV" in income_statement.index and annual_cols else float("nan"),
             "NCAVCashInvRec Latest (Cr)": income_statement.loc["NCAVCashInvRec", annual_cols[0]]
@@ -687,7 +724,35 @@ def build_universe_cache(
             if "InterestCoverage" in income_statement.index and annual_cols else float("nan"),
             "CurrentRatio Latest (x)": income_statement.loc["CurrentRatio", annual_cols[0]]
             if "CurrentRatio" in income_statement.index and annual_cols else float("nan"),
+            "Rev TTM (Cr)": income_statement.loc["Rev", "TTM"]
+            if "Rev" in income_statement.index and "TTM" in income_statement.columns else float("nan"),
+            "Net TTM (Cr)": income_statement.loc["Net", "TTM"]
+            if "Net" in income_statement.index and "TTM" in income_statement.columns else float("nan"),
+            "Exp TTM (Cr)": income_statement.loc["Exp", "TTM"]
+            if "Exp" in income_statement.index and "TTM" in income_statement.columns else float("nan"),
+            "NetWorth Y1 (Cr)": income_statement.loc["NetWorth", annual_cols[0]]
+            if "NetWorth" in income_statement.index and annual_cols else float("nan"),
+            "NetWorth Y8 (Cr)": income_statement.loc["NetWorth", annual_cols[7]]
+            if "NetWorth" in income_statement.index and len(annual_cols) > 7 else float("nan"),
+            "OI Y1 (Cr)": income_statement.loc["OI", annual_cols[0]]
+            if "OI" in income_statement.index and annual_cols else float("nan"),
         }
+
+        # The TTM window itself (quarterly.iloc[:, :4]) is already computed by
+        # add_ttm_column; the 4 quarters before it have no existing computation
+        # anywhere, so this mirrors that same sum(min_count=4) pattern one
+        # window further back. Fewer than 8 quarterly columns means .iloc[:, 4:8]
+        # comes back with fewer than 4 columns, so sum(min_count=4) is NaN —
+        # no explicit length guard needed.
+        prior4 = quarterly.iloc[:, 4:8]
+        row["Rev Prior TTM (Cr)"] = (
+            pd.to_numeric(prior4.loc["Rev"], errors="coerce").sum(min_count=4)
+            if "Rev" in prior4.index else float("nan")
+        )
+        row["Net Prior TTM (Cr)"] = (
+            pd.to_numeric(prior4.loc["Net"], errors="coerce").sum(min_count=4)
+            if "Net" in prior4.index else float("nan")
+        )
         for is_row in rows_needed:
             row_values = _numeric_row(income_statement, is_row)
             for y in range(10):
@@ -697,7 +762,9 @@ def build_universe_cache(
         cfo_values = _numeric_row(balance_sheet, "CFO")
         for y in range(10):
             row[f"Int Y{y + 1} (Cr)"] = int_values[annual_cols[y]] if y < len(annual_cols) else float("nan")
-            row[f"CFO Y{y + 1} (Cr)"] = cfo_values[annual_bs_cols[y]] if y < len(annual_bs_cols) else float("nan")
+            row[f"CFO Y{y + 1} (Cr)"] = (
+                cfo_values[annual_bs_flow_cols[y]] if y < len(annual_bs_flow_cols) else float("nan")
+            )
 
         bottom_up_is_values = {r: _numeric_row(income_statement, r) for r in BOTTOM_UP_IS_ROWS}
         bottom_up_bs_values = {r: _numeric_row(balance_sheet, r) for r in BOTTOM_UP_BS_ROWS}
@@ -1212,6 +1279,549 @@ def industry_revenue_concentration_trend(
     return pd.Series(result)
 
 
+def company_market_share_trend(
+    universe: pd.DataFrame, group_col: str, group_value: str, years: int = 10
+) -> pd.DataFrame:
+    """Long-format `Symbol`/`Year`/`Share (%)` for every company in one
+    specific group (e.g. one Basic Industry) across up to `years` fiscal
+    years — the same per-year "company revenue / group-wide revenue that
+    year" computation `industry_revenue_concentration_trend` already does
+    internally, except that function only keeps the squared-sum HHI; this
+    keeps each company's own share, raw (not pre-aggregated), for a
+    per-company trend chart to plot directly.
+    """
+    subset = universe[universe[group_col] == group_value]
+    rows = []
+    for y in range(1, years + 1):
+        rev = pd.to_numeric(subset[f"Rev Y{y} (Cr)"], errors="coerce")
+        total = rev.sum(min_count=1)
+        if pd.isna(total) or total == 0:
+            continue
+        share = rev / total * 100
+        for symbol, value in zip(subset["Symbol"], share):
+            if pd.notna(value):
+                rows.append({"Symbol": symbol, "Year": f"Y{y}", "Share (%)": round(float(value), 2)})
+    return pd.DataFrame(rows, columns=["Symbol", "Year", "Share (%)"])
+
+
+def company_market_share_summary(
+    universe: pd.DataFrame, group_col: str = "Basic Industry", min_companies: int = 5
+) -> pd.DataFrame:
+    """One row per company (whose `group_col` group has at least
+    `min_companies` peers — others are dropped entirely, same "don't show an
+    unreliable row" convention as the Magic Formula/CCP ranking tables, not
+    shown with `NaN`): `Symbol`, `group_col`, `Current Share (%)` (its
+    revenue as a % of its group's total revenue, latest year), and
+    `Share Δ (pp)` — the median of its own share across `Y1`-`Y3` minus the
+    median across `Y4`-`Y6`, the per-company analog of `industry_overview`'s
+    pooled `Growth Δ` (same recent-vs-prior-3-years momentum window), just
+    computed per company instead of pooled across a whole group.
+
+    Fully vectorized across the whole universe in one pass (`groupby(...).
+    transform(...)` per year, not a per-group Python loop) — same style as
+    `industry_overview`'s own `HHI` column. Default `group_col="Basic
+    Industry"` is the point of this function (the tightest, truest peer
+    group), kept as a parameter only for testing/flexibility, same
+    convention as every other `group_col` parameter in this module.
+    """
+    groups = universe[group_col]
+    group_sizes = groups.map(groups.value_counts())
+
+    shares = {}
+    for y in range(1, 7):
+        rev = pd.to_numeric(universe[f"Rev Y{y} (Cr)"], errors="coerce")
+        total = rev.groupby(groups).transform(lambda s: s.sum(min_count=1))
+        shares[y] = rev / total * 100
+
+    current_share = shares[1].round(2)
+    recent = pd.concat([shares[1], shares[2], shares[3]], axis=1).median(axis=1, skipna=True)
+    prior = pd.concat([shares[4], shares[5], shares[6]], axis=1).median(axis=1, skipna=True)
+    share_delta = (recent - prior).round(2)
+
+    result = pd.DataFrame(
+        {
+            "Symbol": universe["Symbol"],
+            group_col: groups,
+            "Current Share (%)": current_share,
+            "Share Δ (pp)": share_delta,
+        }
+    )
+    return result[group_sizes >= min_companies].reset_index(drop=True)
+
+
+def market_share_movement_passes(
+    universe: pd.DataFrame,
+    group_col: str = "Basic Industry",
+    min_companies: int = 5,
+    growing_threshold: float = 1.0,
+    declining_threshold: float = -1.0,
+) -> tuple[pd.Series, pd.Series, pd.Series]:
+    """Tri-state pass/fail for the Market Share screen's two companion
+    lists — Growing and Declining — built on `company_market_share_summary`'s
+    `Share Δ (pp)`. Unlike Moats/Relative Valuation, this uses a fixed
+    absolute pp threshold rather than an industry percentile: `Share Δ` is
+    already industry-relative by construction (it's a share of that
+    company's own group's revenue), so a flat pp bar is the right lens —
+    same reasoning CCP/Vijay Malik/Net-Net/Magic Formula already use for
+    their own fixed thresholds.
+
+    `company_market_share_summary` only returns rows for companies whose
+    group cleared `min_companies`, so its `Share Δ (pp)` column is first
+    reindexed onto the *full* `universe` (via a Symbol -> value map, which
+    preserves `universe`'s own index) before `scalar_metric_passes` is
+    applied — every other screen function returns a Series aligned 1:1 to
+    `universe.index`, and this one must too for
+    `compute_universe_screens`/`evaluate_screens_for_company`/
+    `portfolio_screen_overlay` to slice it the same way as every other
+    screen. A company missing from the summary (too-thin group, or too
+    little revenue history) gets `pd.NA` for both Growing and Declining.
+
+    Returns `(growing_passes, declining_passes, delta)`.
+    """
+    summary = company_market_share_summary(universe, group_col, min_companies)
+    # drop_duplicates guards against a duplicate Symbol in `universe` itself —
+    # e.g. a Market sheet with the same Symbol pasted in twice, which
+    # merge_market_data's left join otherwise turns into two identical rows
+    # in-memory. Share Δ is computed from the once-a-year fundamentals cache,
+    # not the Market sheet, so both duplicate rows already carry the same
+    # value — keep="first" loses nothing, it just makes the Symbol index
+    # unique enough for .map() to use (which raises InvalidIndexError on a
+    # non-unique mapper index otherwise).
+    delta_by_symbol = summary.drop_duplicates(subset="Symbol", keep="first").set_index("Symbol")["Share Δ (pp)"]
+    delta = universe["Symbol"].map(delta_by_symbol)
+    growing_passes = scalar_metric_passes(delta, growing_threshold, "higher")
+    declining_passes = scalar_metric_passes(delta, declining_threshold, "lower")
+    return growing_passes, declining_passes, delta
+
+
+def portfolio_market_share(holdings: pd.DataFrame, universe: pd.DataFrame) -> pd.DataFrame:
+    """Each portfolio holding's current Basic Industry revenue share and
+    momentum — the portfolio-level counterpart to the Industries page's
+    market share leaderboard and Data Explorer's per-company Market share
+    section. Left-merges `holdings` onto `universe`'s own `Basic Industry`
+    column first (so every holding shows its Basic Industry even if it's
+    excluded from the share computation below), then left-merges
+    `company_market_share_summary(universe)`'s `Current Share (%)`/
+    `Share Δ (pp)` on top — a holding in a too-thin Basic Industry still
+    gets a row, with those two columns `NaN` rather than being silently
+    dropped (same "always show the row, explain why it's blank" convention
+    as `portfolio_fundamentals`).
+    """
+    base = holdings[["Symbol"]].merge(universe[["Symbol", "Basic Industry"]], on="Symbol", how="left")
+    summary = company_market_share_summary(universe)
+    merged = base.merge(summary[["Symbol", "Current Share (%)", "Share Δ (pp)"]], on="Symbol", how="left")
+    return merged[["Symbol", "Basic Industry", "Current Share (%)", "Share Δ (pp)"]]
+
+
+def portfolio_price_returns(
+    sheets: dict[str, pd.DataFrame],
+    symbols: list[str],
+    lookback_years: int = 5,
+    min_coverage: float = 0.8,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Weekly simple returns for the given `symbols`, read from the optional
+    `Portfolio price history` sheet (Date + one column per symbol, pasted
+    from a vendor the same way the `Market` sheet is) — the data behind the
+    Efficient Frontier section on the Portfolio page.
+
+    Only the columns that are both in the sheet and in `symbols` are read —
+    every other column (a benchmark index, a stray blank/duplicate column
+    from pasting) is ignored by construction. Trims to the last
+    `lookback_years` years of the sheet's own date range, masks non-positive
+    prices to NaN (a listed stock's price is never <= 0 — the same "0 is a
+    vendor/paste artifact, not a real value" convention as
+    `merge_market_data`'s Market Cap masking; here it typically means the
+    stock hadn't listed yet as of that week). A symbol whose non-NaN
+    coverage in that window falls below `min_coverage`, or that never had a
+    column in the sheet at all, is dropped and reported in `excluded_symbols`
+    instead of being forced into the computation with too little history.
+
+    Returns `(returns, excluded_symbols)` — `returns` is Date-indexed, one
+    column per included symbol, `pct_change()` of the trimmed/masked prices
+    with the leading all-NaN row dropped. Returns `(empty, symbols)` if the
+    sheet doesn't exist, so callers can degrade gracefully.
+    """
+    price_sheet = sheets.get("Portfolio price history")
+    if price_sheet is None or price_sheet.empty:
+        return pd.DataFrame(), sorted(set(symbols))
+
+    present = [s for s in symbols if s in price_sheet.columns]
+    excluded = sorted(set(symbols) - set(present))
+
+    prices = price_sheet[["Date", *present]].copy()
+    prices["Date"] = pd.to_datetime(prices["Date"], errors="coerce")
+    prices = prices.dropna(subset=["Date"]).sort_values("Date").set_index("Date")
+
+    cutoff = prices.index.max() - pd.DateOffset(years=lookback_years)
+    prices = prices.loc[prices.index > cutoff]
+
+    for col in present:
+        prices[col] = pd.to_numeric(prices[col], errors="coerce")
+    prices = prices.mask(prices <= 0)
+
+    coverage = prices.notna().mean()
+    thin = coverage[coverage < min_coverage].index.tolist()
+    excluded = sorted(set(excluded) | set(thin))
+    prices = prices.drop(columns=thin)
+
+    # fill_method=None: pct_change's default forward-fills a gap before diffing, which would
+    # turn a masked 0.0 (missing week) into a silent 0% return instead of a NaN.
+    returns = prices.pct_change(fill_method=None).dropna(how="all")
+    return returns, excluded
+
+
+FRONTIER_COLUMNS = ["Return (%)", "Volatility (%)"]
+
+
+def _portfolio_optimization_constraints(
+    n: int, max_weight: float, sector_by_symbol: pd.Series | None, max_sector_weight: float
+) -> tuple[list[tuple[float, float]], list[dict]]:
+    """Shared bounds/constraints for every long-only portfolio optimizer in
+    this module (the mean-variance frontier, Minimum Variance, Risk Parity)
+    so caps behave identically everywhere rather than being reimplemented
+    three times: one budget equality constraint (`sum(w) == 1`), one upper
+    bound per asset (`max_weight`, auto-raised to `1/n` if the caller's
+    chosen cap would otherwise make the budget constraint infeasible), and
+    — if `sector_by_symbol` is given (a `pd.Series` indexed in the *same
+    order* as the assets being optimized) — **one** inequality constraint
+    (not one per sector) whose `fun` returns a whole array, one slot per
+    distinct sector, each capped at `max_sector_weight`. scipy's SLSQP
+    accepts a vector-valued `fun` for a single constraint dict exactly like
+    this; at ~40 sectors over ~115 assets, one array-returning Python
+    callback per solver iteration instead of 40 separate ones is roughly
+    4-5x faster per solve (confirmed empirically) — real-world portfolios
+    this size were taking over a minute end-to-end before this change, from
+    Python-call overhead alone, not the actual linear-algebra cost. An
+    infeasible sector cap isn't auto-corrected; it just causes the solve to
+    fail to converge, which every caller already handles (skip a frontier
+    point, or return all-NaN for a single-portfolio optimizer) rather than
+    crashing.
+    """
+    max_weight = max(max_weight, 1.0 / n)
+    bounds = [(0.0, max_weight)] * n
+    constraints = [{"type": "eq", "fun": lambda w: w.sum() - 1.0}]
+    if sector_by_symbol is not None:
+        sectors = sector_by_symbol.to_numpy()
+        sector_matrix = np.array([sectors == sector for sector in pd.unique(sectors)], dtype=float)
+        constraints.append({"type": "ineq", "fun": lambda w, m=sector_matrix: max_sector_weight - m @ w})
+    return bounds, constraints
+
+
+def shrink_covariance_to_diagonal(sigma: np.ndarray, shrinkage: float) -> np.ndarray:
+    """Shrinks `sigma`'s off-diagonal (correlation) entries toward 0 by
+    `shrinkage` (clamped to `[0, 1]`; `0` = unchanged, `1` = fully
+    diagonal/zero correlation), leaving the diagonal (each asset's own
+    variance) exactly as-is. The simplest, most directly testable of the
+    standard Ledoit-Wolf-style shrinkage targets, and the one most relevant
+    when the problem is specifically "too many correlated names, noisy
+    correlation estimates" rather than noisy variances.
+    """
+    shrinkage = min(max(shrinkage, 0.0), 1.0)
+    diagonal = np.diag(np.diag(sigma))
+    return diagonal + (1.0 - shrinkage) * (sigma - diagonal)
+
+
+def optimal_shrinkage_intensity(returns: pd.DataFrame) -> float:
+    """The Ledoit-Wolf asymptotic-optimal shrinkage intensity toward the
+    diagonal target used by `shrink_covariance_to_diagonal` — not applied
+    anywhere automatically; this only computes a sensible *default*, which
+    `pages/portfolio.py` pre-fills into an adjustable slider.
+
+    For each off-diagonal pair (i, j), `pi_ij` is the estimated sampling
+    variance of that sample covariance entry across periods
+    (`mean_t((x_ti * x_tj - s_ij)^2)`, period-demeaned `x`); the intensity
+    is the ratio of total estimation noise to total squared off-diagonal
+    magnitude, divided by the number of periods — the standard Ledoit-Wolf
+    closed form for a diagonal target — clipped to `[0, 1]`. Returns `0.0`
+    with fewer than 3 usable periods or fewer than 2 assets (not enough to
+    estimate the noise term).
+    """
+    clean = returns.dropna(axis=1, how="all").dropna(how="any")
+    t, n = clean.shape
+    if t < 3 or n < 2:
+        return 0.0
+
+    x = clean.to_numpy() - clean.to_numpy().mean(axis=0)
+    s = (x.T @ x) / t
+
+    off_diag_mask = ~np.eye(n, dtype=bool)
+    outer_products = np.einsum("ti,tj->tij", x, x)  # x_t @ x_t.T for every period t
+    pi_matrix = ((outer_products - s) ** 2).mean(axis=0)
+
+    numerator = pi_matrix[off_diag_mask].sum()
+    denominator = (s[off_diag_mask] ** 2).sum()
+    if denominator == 0:
+        return 0.0
+
+    return float(np.clip(numerator / denominator / t, 0.0, 1.0))
+
+
+def annualized_mean_covariance(
+    returns: pd.DataFrame, periods_per_year: int = 52, shrinkage: float = 0.0
+) -> tuple[np.ndarray, np.ndarray]:
+    """The one place every optimizer in this module gets its annualized
+    `mu`/`sigma` from. `shrinkage` (`0.0` default — a no-op, so every
+    existing caller is unaffected unless it opts in) applies
+    `shrink_covariance_to_diagonal` to the annualized covariance only; the
+    mean is never shrunk, since shrinkage is a covariance-only concept.
+    """
+    mu = returns.mean().to_numpy() * periods_per_year
+    sigma = returns.cov().to_numpy() * periods_per_year
+    if shrinkage:
+        sigma = shrink_covariance_to_diagonal(sigma, shrinkage)
+    return mu, sigma
+
+
+def minimum_variance_weights(
+    returns: pd.DataFrame,
+    periods_per_year: int = 52,
+    max_weight: float = 1.0,
+    sector_by_symbol: pd.Series | None = None,
+    max_sector_weight: float = 1.0,
+    shrinkage: float = 0.0,
+) -> pd.Series:
+    """The single long-only global-minimum-variance portfolio — a "Risk
+    Based" alternative to the full mean-variance frontier: it ignores
+    expected return entirely (the noisiest input to mean-variance
+    optimization) and optimizes purely on the covariance matrix, which is
+    far more stable. Same long-only budget/cap constraints as every other
+    optimizer in this module (`_portfolio_optimization_constraints`).
+
+    Returns a 0-1 weight `pd.Series` indexed by `returns.columns`; empty if
+    fewer than 2 assets have usable returns, all-NaN if the solve doesn't
+    converge (e.g. an infeasible sector cap) — never a silent equal-weight
+    fallback, which could itself violate the caller's own caps.
+    """
+    returns = returns.dropna(axis=1, how="all")
+    if returns.shape[1] < 2:
+        return pd.Series(dtype=float)
+
+    _, sigma = annualized_mean_covariance(returns, periods_per_year, shrinkage)
+    n = sigma.shape[0]
+    bounds, constraints = _portfolio_optimization_constraints(n, max_weight, sector_by_symbol, max_sector_weight)
+
+    equal_weight = np.full(n, 1.0 / n)
+    result = minimize(lambda w: w @ sigma @ w, equal_weight, method="SLSQP", bounds=bounds, constraints=constraints)
+    weights = result.x if result.success else np.full(n, float("nan"))
+    return pd.Series(weights, index=returns.columns)
+
+
+def risk_parity_weights(
+    returns: pd.DataFrame,
+    periods_per_year: int = 52,
+    max_weight: float = 1.0,
+    sector_by_symbol: pd.Series | None = None,
+    max_sector_weight: float = 1.0,
+    shrinkage: float = 0.0,
+) -> pd.Series:
+    """Equal Risk Contribution — a genuinely different objective from
+    Minimum Variance (which just minimizes total variance, typically
+    concentrating into the least-correlated-away names): minimizes the
+    spread between each asset's own risk contribution
+    (`w_i * (sigma @ w)_i`) and the equal-contribution target (total
+    portfolio variance / n), under the same long-only budget/cap
+    constraints as every other optimizer here. Also ignores expected
+    return entirely, same rationale as Minimum Variance.
+
+    Returns a 0-1 weight `pd.Series` indexed by `returns.columns`; empty if
+    fewer than 2 assets have usable returns, all-NaN if the solve doesn't
+    converge.
+    """
+    returns = returns.dropna(axis=1, how="all")
+    if returns.shape[1] < 2:
+        return pd.Series(dtype=float)
+
+    _, sigma = annualized_mean_covariance(returns, periods_per_year, shrinkage)
+    n = sigma.shape[0]
+    bounds, constraints = _portfolio_optimization_constraints(n, max_weight, sector_by_symbol, max_sector_weight)
+
+    def risk_contribution_spread(w: np.ndarray) -> float:
+        portfolio_variance = w @ sigma @ w
+        if portfolio_variance <= 0:
+            return 0.0
+        # Normalized to each asset's *share* of total variance (summing to 1, target 1/n)
+        # rather than raw contributions — raw variance-scale values (~1e-4 here) give SLSQP
+        # too flat a gradient near the equal-weight starting point to actually move.
+        contributions = w * (sigma @ w) / portfolio_variance
+        target = 1.0 / n
+        return float(np.sum((contributions - target) ** 2))
+
+    equal_weight = np.full(n, 1.0 / n)
+    result = minimize(
+        risk_contribution_spread, equal_weight, method="SLSQP", bounds=bounds, constraints=constraints
+    )
+    weights = result.x if result.success else np.full(n, float("nan"))
+    return pd.Series(weights, index=returns.columns)
+
+
+def _max_achievable_return(
+    mu: np.ndarray, bounds: list[tuple[float, float]], constraints: list[dict], warm_start: np.ndarray
+) -> float:
+    """The actual highest return achievable under the given long-only
+    budget/cap constraints — the correct upper end for the frontier's
+    target-return sweep. `mu.max()` (one best asset's own return) is only
+    reachable when nothing caps how much of that single asset can be held;
+    once a `max_weight`/sector cap is in effect it's almost always
+    unreachable, and sweeping targets above the true achievable maximum
+    just wastes time — `scipy.optimize.minimize` burns its full iteration
+    budget failing to satisfy an impossible target, for every such point.
+    A plain *linear* objective (`-w @ mu`) inside the same constraint set
+    converges in a handful of iterations (no quadratic curvature to search,
+    the optimum sits at a constraint-set vertex), so this stays cheap even
+    at 100+ assets.
+    """
+    result = minimize(lambda w: -w @ mu, warm_start, method="SLSQP", bounds=bounds, constraints=constraints)
+    return float(result.x @ mu) if result.success else float(mu.max())
+
+
+def efficient_frontier_from_returns(
+    returns: pd.DataFrame,
+    periods_per_year: int = 52,
+    num_points: int = 20,
+    max_weight: float = 1.0,
+    sector_by_symbol: pd.Series | None = None,
+    max_sector_weight: float = 1.0,
+    shrinkage: float = 0.0,
+) -> pd.DataFrame:
+    """The long-only minimum-variance efficient frontier for `returns`
+    (one column per asset, one row per period) — weights constrained to
+    `0 <= w <= max_weight` and `sum(w) == 1`, realistic for a retail equity
+    portfolio that can't actually short most of these names (no
+    short-selling toggle). `max_weight`/`sector_by_symbol`/
+    `max_sector_weight`/`shrinkage` default to no-ops (`1.0`/`None`/`1.0`/
+    `0.0`), so an unchanged call behaves exactly as before any of these were
+    added — see `_portfolio_optimization_constraints`/
+    `annualized_mean_covariance` for what each one does.
+
+    Annualizes the period mean/covariance via `annualized_mean_covariance`
+    (`* periods_per_year` — variance scales linearly with time under the
+    i.i.d. assumption this classic Markowitz setup already relies on), gets
+    its sweep-starting point from `minimum_variance_weights` (not
+    re-solved inline — this is the one place both are needed together),
+    then sweeps a target-return grid from that point's own return up to the
+    actual highest return achievable under the same constraints
+    (`_max_achievable_return` — **not** `mu.max()`, the single best asset's
+    own return, which is almost never reachable once `max_weight`/sector
+    caps are in effect, and sweeping past it is what made this function
+    pathologically slow before this was fixed: dozens of genuinely
+    infeasible target points, each burning scipy's full iteration budget
+    trying to hit an impossible target). Each target is one small quadratic
+    program — `scipy.optimize.minimize` (SLSQP) minimizing `w @ sigma @ w`
+    subject to the target-return and shared budget/cap constraints —
+    warm-started from the previous point's weights for speed and stability.
+    A target that fails to converge is skipped rather than
+    raised.
+
+    Returns a `Return (%)`/`Volatility (%)` row per achieved point, sorted
+    by volatility, plus one additional column per asset (named for its
+    symbol) holding that point's own weight (0-1, summing to 1 across those
+    asset columns) — so a caller can show *which* holdings a given point on
+    the curve actually means, not just its return/risk. Empty (with
+    FRONTIER_COLUMNS, no asset columns) if fewer than 2 assets have usable
+    returns, or if the Minimum Variance starting point itself can't be
+    found (e.g. an infeasible sector cap).
+    """
+    returns = returns.dropna(axis=1, how="all")
+    if returns.shape[1] < 2:
+        return pd.DataFrame(columns=FRONTIER_COLUMNS)
+
+    mu, sigma = annualized_mean_covariance(returns, periods_per_year, shrinkage)
+    n = len(mu)
+    bounds, base_constraints = _portfolio_optimization_constraints(
+        n, max_weight, sector_by_symbol, max_sector_weight
+    )
+
+    min_var_weights_series = minimum_variance_weights(
+        returns, periods_per_year, max_weight, sector_by_symbol, max_sector_weight, shrinkage
+    )
+    if min_var_weights_series.isna().any():
+        return pd.DataFrame(columns=FRONTIER_COLUMNS)
+    min_var_weights = min_var_weights_series.to_numpy()
+    min_var_return = float(min_var_weights @ mu)
+
+    def min_variance_for_target(target: float, warm_start: np.ndarray) -> np.ndarray | None:
+        constraints = base_constraints + [{"type": "eq", "fun": lambda w, t=target: w @ mu - t}]
+        result = minimize(
+            lambda w: w @ sigma @ w, warm_start, method="SLSQP", bounds=bounds, constraints=constraints
+        )
+        return result.x if result.success else None
+
+    max_return = _max_achievable_return(mu, bounds, base_constraints, min_var_weights)
+    targets = np.linspace(min_var_return, max_return, num_points)
+    points = []
+    warm_start = min_var_weights
+    for target in targets:
+        weights = min_variance_for_target(target, warm_start)
+        if weights is None:
+            continue
+        warm_start = weights
+        point = {
+            "Return (%)": float(weights @ mu) * 100,
+            "Volatility (%)": float(np.sqrt(weights @ sigma @ weights)) * 100,
+        }
+        point.update(zip(returns.columns, weights))
+        points.append(point)
+
+    columns = FRONTIER_COLUMNS + list(returns.columns)
+    return pd.DataFrame(points, columns=columns).sort_values("Volatility (%)").reset_index(drop=True)
+
+
+def portfolio_current_weights(returns: pd.DataFrame, holdings: pd.DataFrame) -> pd.Series:
+    """Each `returns.columns` symbol's current weight in the portfolio —
+    Current Value renormalized over only the symbols with a column in
+    `returns` (same "exclude and renormalize" convention as
+    `portfolio_fundamentals`/`portfolio_weighted_pe`) — as a 0-1 fraction
+    indexed by symbol, same shape as one `efficient_frontier_from_returns`
+    row's asset-weight columns, so the two are directly comparable
+    (suggested vs. current). All zero if no holding matches a `returns`
+    column or there's no usable Current Value.
+    """
+    included = holdings[holdings["Symbol"].isin(returns.columns)]
+    included_value = included["Current Value"].sum()
+    if included.empty or not included_value:
+        return pd.Series(0.0, index=returns.columns)
+    return (included.set_index("Symbol")["Current Value"] / included_value).reindex(returns.columns, fill_value=0.0)
+
+
+def portfolio_frontier_point(
+    returns: pd.DataFrame, holdings: pd.DataFrame, periods_per_year: int = 52, shrinkage: float = 0.0
+) -> dict:
+    """Where the portfolio's own actual (Current-Value-weighted) holdings
+    sit on the Return/Volatility plane implied by `returns`'s annualized
+    mean/covariance — the point plotted alongside the frontier curve from
+    `efficient_frontier_from_returns`. `shrinkage` (default `0.0`, a no-op)
+    should be passed the same value given to the frontier call it's plotted
+    against — same `annualized_mean_covariance`, so the two are measured on
+    an apples-to-apples covariance basis rather than the point silently
+    using the raw sample covariance while the curve uses a shrunk one.
+
+    Weights are each included symbol's Current Value renormalized over only
+    the symbols with a column in `returns` (a holding missing/excluded from
+    `returns` can't contribute a return/risk estimate) — same "exclude and
+    renormalize" convention as `portfolio_fundamentals`/`portfolio_weighted_pe`.
+    `weight_covered_pct` reports how much of the portfolio's total Current
+    Value that subset represents, for the page's disclosure caption.
+
+    Returns `{"return_pct", "volatility_pct", "weight_covered_pct"}`, all
+    NaN if `returns` has no usable columns or no holding matches one.
+    """
+    total_value = holdings["Current Value"].sum()
+    included = holdings[holdings["Symbol"].isin(returns.columns)]
+    included_value = included["Current Value"].sum()
+
+    if included.empty or not included_value:
+        return {"return_pct": float("nan"), "volatility_pct": float("nan"), "weight_covered_pct": 0.0}
+
+    weights = portfolio_current_weights(returns, holdings).to_numpy()
+    mu, sigma = annualized_mean_covariance(returns, periods_per_year, shrinkage)
+
+    return {
+        "return_pct": float(weights @ mu) * 100,
+        "volatility_pct": float(np.sqrt(weights @ sigma @ weights)) * 100,
+        "weight_covered_pct": float(included_value / total_value * 100) if total_value else 0.0,
+    }
+
+
 def industry_metric_median_trend(
     universe: pd.DataFrame, group_col: str, group_value: str, row: str, years: int = 10
 ) -> pd.Series:
@@ -1229,6 +1839,156 @@ def industry_metric_median_trend(
     return medians.round(2)
 
 
+LIFECYCLE_PHASES = ["Emergent", "Growth", "Mature", "Decline"]
+
+# The 4 classification levels, coarsest-last — the one place this list
+# lives; pages/industries.py's "Classification level" selectbox and the
+# Life Cycle Summary section both import this rather than each keeping
+# their own copy of the literal.
+LIFECYCLE_LEVELS = ["Basic Industry", "Industry", "Sector", "Macro-economic Sector"]
+
+
+def industry_lifecycle_trend(
+    universe: pd.DataFrame,
+    group_col: str,
+    group_value: str,
+    years: int = 10,
+    mature_growth_threshold: float = 8.0,
+) -> pd.DataFrame:
+    """Classic industry-life-cycle read for one specific group: a 10-year
+    revenue S-curve (`Revenue (Cr)`), its own YoY growth rate (`Growth (%)`),
+    a smoothed revenue-share `HHI`, and a per-year `Phase` classification
+    (`LIFECYCLE_PHASES`) derived from just those two signals.
+
+    `Revenue (Cr)` reuses `aggregate_universe_by_year(subset, "Rev", "Cr",
+    years)` unmodified — it already sums whatever subset of `universe` it's
+    given, so filtering to `group_col == group_value` first is all that's
+    needed. `Growth (%)` is this summed series' *own* `.pct_change()` — the
+    S-curve's own slope — deliberately not a median of each company's own
+    growth rate (`industry_metric_median_trend(..., "RevGrowth")`, used
+    elsewhere on this page), since a median-of-individual-companies is
+    exactly the shape of thing a single outlier-prone small company can skew
+    (the same class of bug already fixed once this session for the
+    scorecard's `Growth Δ`). `HHI` reuses
+    `industry_revenue_concentration_trend` unmodified, smoothed with a
+    3-year trailing rolling mean before its own direction is read, to damp
+    the year-to-year noise a thin group's revenue-share HHI can otherwise
+    show (same concern, same fix shape as that earlier bug).
+
+    Phase rule, per year (chronological, oldest first):
+    - `Growth < 0` -> Decline
+    - `0 <= Growth < mature_growth_threshold` -> Mature
+    - `Growth >= mature_growth_threshold` and smoothed-HHI flat/falling
+      (fragmenting -- new entrants still piling in) -> Growth
+    - `Growth >= mature_growth_threshold` and smoothed-HHI rising (still
+      concentrated among early movers) -> Emergent
+    - No prior year to compute `Growth` from (the oldest year) -> `pd.NA`
+
+    `mature_growth_threshold` is the one judgment call made an adjustable
+    knob (a page slider), same "make the threshold a control, not a
+    hardcoded constant" convention as every other screen in this app.
+    """
+    subset = universe[universe[group_col] == group_value]
+    revenue = aggregate_universe_by_year(subset, "Rev", "Cr", years).iloc[::-1]
+    growth = revenue.pct_change() * 100
+
+    hhi = industry_revenue_concentration_trend(universe, group_col, group_value, years).iloc[::-1]
+    hhi_smooth = hhi.rolling(3, min_periods=1).mean()
+    hhi_delta = hhi_smooth.diff()
+
+    phases = []
+    for g, hd in zip(growth, hhi_delta):
+        if pd.isna(g):
+            phases.append(pd.NA)
+        elif g < 0:
+            phases.append("Decline")
+        elif g < mature_growth_threshold:
+            phases.append("Mature")
+        elif pd.isna(hd) or hd <= 0:
+            phases.append("Growth")
+        else:
+            phases.append("Emergent")
+
+    return pd.DataFrame(
+        {
+            "Revenue (Cr)": revenue.round(2),
+            "Growth (%)": growth.round(2),
+            "HHI": hhi.round(1),
+            "Phase": phases,
+        }
+    )
+
+
+def industry_lifecycle_points(lifecycle_frame: pd.DataFrame) -> dict[str, str | None]:
+    """First chronological year of each named phase transition in
+    `lifecycle_frame["Phase"]` (from `industry_lifecycle_trend`) --
+    Emergent->Growth is the "Annealing point," Growth->Mature the "Shakeout
+    point," Mature->Decline the "Disruption point." `None` for a transition
+    that never occurs in the window (e.g. an industry that was already
+    Mature for the whole 10 years has no Annealing or Shakeout point to
+    find) -- callers show "Not observed in this window," never a guess.
+    Only the *first* occurrence of each transition is kept, scanning
+    oldest-to-latest, even if the phase sequence flips back and forth.
+    """
+    transition_names = {
+        ("Emergent", "Growth"): "Annealing",
+        ("Growth", "Mature"): "Shakeout",
+        ("Mature", "Decline"): "Disruption",
+    }
+    points: dict[str, str | None] = {"Annealing": None, "Shakeout": None, "Disruption": None}
+    prev_phase = None
+    for year, phase in lifecycle_frame["Phase"].items():
+        if pd.isna(phase):
+            continue
+        if prev_phase is not None:
+            name = transition_names.get((prev_phase, phase))
+            if name is not None and points[name] is None:
+                points[name] = year
+        prev_phase = phase
+    return points
+
+
+def industry_lifecycle_summary(
+    universe: pd.DataFrame,
+    levels: list[str] = LIFECYCLE_LEVELS,
+    years: int = 10,
+    mature_growth_threshold: float = 8.0,
+    min_companies: int = 5,
+) -> pd.DataFrame:
+    """One row per classification level in `levels`, counting how many of
+    that level's groups are *currently* (their latest year) in each
+    `LIFECYCLE_PHASES` phase — the cross-tab answer to "how many Basic
+    Industries/Industries/Sectors/Macro-economic Sectors are in which
+    stage," across all 4 levels in one shot.
+
+    Reuses `industry_lifecycle_trend` exactly as-is, once per group (not a
+    new classification formula) — a group with fewer than `min_companies`
+    companies (same reliability bar as every other industry-level stat in
+    this app) or whose entire `Phase` history is `NaN` (not enough year-over-
+    year history to classify even one year) is tallied under its own
+    `Not Classified` column instead of silently dropped, so a level's row
+    always sums to its real group count.
+    """
+    rows = []
+    for level in levels:
+        counts = {phase: 0 for phase in LIFECYCLE_PHASES}
+        counts["Not Classified"] = 0
+        for group_value, group_universe in universe.groupby(level):
+            if len(group_universe) < min_companies:
+                counts["Not Classified"] += 1
+                continue
+            lifecycle = industry_lifecycle_trend(
+                universe, level, group_value, years=years, mature_growth_threshold=mature_growth_threshold
+            )
+            current_phase = lifecycle["Phase"].dropna()
+            if current_phase.empty:
+                counts["Not Classified"] += 1
+            else:
+                counts[current_phase.iloc[-1]] += 1
+        rows.append({"Level": level, **counts})
+    return pd.DataFrame(rows).set_index("Level")
+
+
 def metric_moat_passes(
     universe: pd.DataFrame,
     row: str,
@@ -1237,6 +1997,7 @@ def metric_moat_passes(
     consistency: str = "all_years",
     years: int = 10,
     unit: str = "%",
+    inclusive: bool = False,
 ) -> pd.Series:
     """Tri-state (True/False/pd.NA) verdict for one screen reading IS row `row`.
 
@@ -1253,29 +2014,51 @@ def metric_moat_passes(
     to read (`"{row} Y{y} ({unit})"`) — every screen so far uses the default
     `"%"`; Vijay Malik Pro's "CFO every year positive" check is the first to
     pass `unit="Cr"`, reusing the already-cached `CFO Y1..Y10 (Cr)` columns.
+    `inclusive=True` clears the bar at an exact tie too (`>=`/`<=` instead of
+    `>`/`<`) — every screen before Underestimated is written in strict
+    `>`/`<` terms, so the default keeps them byte-for-byte unaffected.
     """
     cols = [f"{row} Y{y} ({unit})" for y in range(1, years + 1)]
     has_full_history = universe[cols].notna().all(axis=1)
     if consistency == "median":
         value = universe[cols].median(axis=1)
-        meets_bar = value.gt(thresholds) if direction == "higher" else value.lt(thresholds)
+        if direction == "higher":
+            meets_bar = value.ge(thresholds) if inclusive else value.gt(thresholds)
+        else:
+            meets_bar = value.le(thresholds) if inclusive else value.lt(thresholds)
     elif direction == "higher":
-        meets_bar = universe[cols].gt(thresholds, axis=0).all(axis=1)
+        meets_bar = (
+            universe[cols].ge(thresholds, axis=0).all(axis=1)
+            if inclusive
+            else universe[cols].gt(thresholds, axis=0).all(axis=1)
+        )
     else:
-        meets_bar = universe[cols].lt(thresholds, axis=0).all(axis=1)
+        meets_bar = (
+            universe[cols].le(thresholds, axis=0).all(axis=1)
+            if inclusive
+            else universe[cols].lt(thresholds, axis=0).all(axis=1)
+        )
     result = pd.Series(pd.NA, index=universe.index, dtype=object)
     result[has_full_history] = meets_bar[has_full_history]
     return result
 
 
-def scalar_metric_passes(values: pd.Series, threshold: float, direction: str = "higher") -> pd.Series:
+def scalar_metric_passes(
+    values: pd.Series, threshold, direction: str = "higher", inclusive: bool = False
+) -> pd.Series:
     """Tri-state (True/False/pd.NA) verdict for a single-scalar-per-company
     column (not a `Y1..Y10` history) — e.g. an already-computed 10Y CAGR, a
     latest-year ratio, or Market Cap. The scalar equivalent of
     `metric_moat_passes`, used by the Vijay Malik screen where each of the 5
-    checks is one column, not a 10-year series.
+    checks is one column, not a 10-year series. `threshold` may be a scalar
+    or a per-row Series (e.g. a per-company peer-relative bar). `inclusive=True`
+    clears the bar at an exact tie too (`>=`/`<=`) — every screen before
+    Underestimated is strict `>`/`<`, so the default leaves them unaffected.
     """
-    meets_bar = values.gt(threshold) if direction == "higher" else values.lt(threshold)
+    if direction == "higher":
+        meets_bar = values.ge(threshold) if inclusive else values.gt(threshold)
+    else:
+        meets_bar = values.le(threshold) if inclusive else values.lt(threshold)
     result = pd.Series(pd.NA, index=values.index, dtype=object)
     has_value = values.notna()
     result[has_value] = meets_bar[has_value]
@@ -1527,6 +2310,7 @@ def company_vantage_metrics(
     """
     annual_cols = [c for c in income_statement.columns if c != "TTM"]
     annual_bs_cols = list(balance_sheet.columns)
+    annual_bs_flow_cols = _annual_flow_cols(annual_bs_cols)
     int_row = _numeric_row(income_statement, "Int")
     cfo_row = _numeric_row(balance_sheet, "CFO")
 
@@ -1538,7 +2322,9 @@ def company_vantage_metrics(
     }
     for y in range(years):
         one_row[f"Int Y{y + 1} (Cr)"] = [int_row[annual_cols[y]] if y < len(annual_cols) else float("nan")]
-        one_row[f"CFO Y{y + 1} (Cr)"] = [cfo_row[annual_bs_cols[y]] if y < len(annual_bs_cols) else float("nan")]
+        one_row[f"CFO Y{y + 1} (Cr)"] = (
+            [cfo_row[annual_bs_flow_cols[y]] if y < len(annual_bs_flow_cols) else float("nan")]
+        )
 
     metrics = vantage_metrics(pd.DataFrame(one_row), decay, rate, years).iloc[0]
 
@@ -1718,6 +2504,422 @@ def relative_valuation_scatter_frame(
     return frame
 
 
+# Underestimated screen (SPEC - Underestimated screen.md): gated, then ranked.
+# Every gate must pass (strict 7-year window, pd.NA if the window isn't full —
+# no 5-year fallback) before a company is ranked by cheapness. Two tracks —
+# non-financials (gates 1-14) and financials (gates 1-7 shared, then F8-F10
+# instead of 8-14, since cash flow/ROCE/debt/operating-margin checks aren't
+# meaningful for lenders). Config lists below carry only the gates that have
+# an adjustable threshold — gates with no threshold (history-availability and
+# "not stalled" checks) are pure code, driven by UNDERESTIMATED_GATE_LABELS
+# for display instead.
+UNDERESTIMATED_CHECKS = [
+    {"key": "mcap_floor", "label": "Market Cap floor", "unit": "Cr", "default": 500.0, "direction": "higher"},
+    {"key": "rev_growth", "label": "Revenue growth (7Y CAGR)", "unit": "%", "default": 10.0, "direction": "higher"},
+    {"key": "net_growth", "label": "Profit growth (7Y CAGR)", "unit": "%", "default": 12.0, "direction": "higher"},
+    {
+        "key": "rev_consistency", "label": "Revenue consistency (years up, of 7)", "unit": "x", "default": 5.0,
+        "direction": "higher",
+    },
+    {
+        "key": "profit_consistency", "label": "Profit consistency (years up, of 7)", "unit": "x", "default": 4.0,
+        "direction": "higher",
+    },
+    {"key": "cash_backing", "label": "Cash backing (7Y CFO / Net)", "unit": "x", "default": 0.70, "direction": "higher"},
+    {
+        "key": "roce", "label": "Return on capital (ROCE ex-cash, 7Y median)", "unit": "%", "default": 20.0,
+        "direction": "higher",
+    },
+    {"key": "low_debt", "label": "Low debt (Borrowings / NetWorth)", "unit": "x", "default": 1.0, "direction": "lower"},
+    {"key": "fresh_equity_nonfin", "label": "Little fresh equity", "unit": "%", "default": 20.0, "direction": "lower"},
+    {
+        "key": "cyclical_multiple", "label": "Not a cyclical peak (x of 10Y median OPM)", "unit": "x", "default": 1.3,
+        "direction": "lower",
+    },
+    {
+        "key": "one_off", "label": "Not a one-off (Other income / (Op. Profit + Other income))", "unit": "%",
+        "default": 25.0, "direction": "lower",
+    },
+]
+
+UNDERESTIMATED_FIN_CHECKS = [
+    {"key": "roe", "label": "Return on equity (7Y median)", "unit": "%", "default": 12.0, "direction": "higher"},
+    {"key": "fresh_equity_fin", "label": "Little fresh equity", "unit": "%", "default": 30.0, "direction": "lower"},
+]
+
+# Gate evaluation order per track, matching the spec's own table order — used
+# both for the combined AND (reduce(and_tri_state, ...)) and for the funnel's
+# remaining-count-per-gate and "first failing gate" detail text. Gates 1-7
+# are shared verbatim between the two tracks (same underlying Series, not
+# recomputed) — the two lists simply both name those 7 keys.
+NONFIN_GATE_ORDER = [
+    "mcap_floor", "history_window", "rev_growth", "net_growth", "rev_consistency",
+    "always_profitable", "profit_consistency", "growth_not_stalled", "cash_backing",
+    "roce", "low_debt", "fresh_equity_nonfin", "cyclical_multiple", "one_off",
+]
+FIN_GATE_ORDER = [
+    "mcap_floor", "history_window", "rev_growth", "net_growth", "rev_consistency",
+    "always_profitable", "profit_consistency", "profit_not_stalled_fin", "roe", "fresh_equity_fin",
+]
+
+UNDERESTIMATED_GATE_LABELS = {
+    "mcap_floor": "1. Market Cap floor",
+    "history_window": "2. 7-year history",
+    "rev_growth": "3. Revenue growth",
+    "net_growth": "4. Profit growth",
+    "rev_consistency": "5. Revenue consistency",
+    "always_profitable": "6. Always profitable",
+    "profit_consistency": "7. Profit consistency",
+    "growth_not_stalled": "8. Growth not stalled",
+    "cash_backing": "9. Cash backing",
+    "roce": "10. Return on capital",
+    "low_debt": "11. Low debt",
+    "fresh_equity_nonfin": "12. Little fresh equity",
+    "cyclical_multiple": "13. Not a cyclical peak",
+    "one_off": "14. Not a one-off",
+    "profit_not_stalled_fin": "F8. Profit not stalled",
+    "roe": "F9. Return on equity",
+    "fresh_equity_fin": "F10. Little fresh equity",
+}
+
+
+def _fresh_equity_pct(universe: pd.DataFrame, years: int = 7) -> pd.Series:
+    """max(0, (NetWorth Y1 - NetWorth Y{years+1}) - sum(Net Y1..Y{years})) /
+    NetWorth Y1 * 100 — how much of a company's equity growth over the window
+    came from fresh capital raised rather than retained profit (spec gates 12
+    and F10 — same formula, different threshold). NaN unless NetWorth Y1,
+    NetWorth Y{years+1} and every one of Net Y1..Y{years} are present.
+    """
+    net_cols = [f"Net Y{y} (Cr)" for y in range(1, years + 1)]
+    net_worth1 = pd.to_numeric(universe["NetWorth Y1 (Cr)"], errors="coerce")
+    net_worth_base = pd.to_numeric(universe[f"NetWorth Y{years + 1} (Cr)"], errors="coerce")
+    net_sum = universe[net_cols].apply(pd.to_numeric, errors="coerce").sum(axis=1, min_count=years)
+    fresh_equity = ((net_worth1 - net_worth_base) - net_sum).clip(lower=0)
+    return _safe_divide(fresh_equity, net_worth1) * 100
+
+
+def _consistency_gate(universe: pd.DataFrame, row: str, threshold, unit: str = "Cr", years: int = 7) -> pd.Series:
+    """Tri-state: count of k in 1..years where `row` Yk > Y(k+1) is >=
+    `threshold` (spec gates 5/7 — "count ... >= N of 7"). NA unless
+    Y1..Y{years+1} are all present.
+    """
+    cols = [f"{row} Y{y} ({unit})" for y in range(1, years + 2)]
+    has_full = universe[cols].notna().all(axis=1)
+    count = pd.Series(0, index=universe.index, dtype="int64")
+    for k in range(1, years + 1):
+        count = count + (universe[f"{row} Y{k} ({unit})"] > universe[f"{row} Y{k + 1} ({unit})"]).astype("int64")
+    meets = count.ge(threshold)
+    result = pd.Series(pd.NA, index=universe.index, dtype=object)
+    result[has_full] = meets[has_full]
+    return result
+
+
+def underestimated_passes(universe: pd.DataFrame, thresholds: dict) -> dict:
+    """Tri-state (True/False/pd.NA) verdict for every gate of the
+    "Underestimated" screen, for both tracks. Gates 1-7 are identical for
+    both tracks (computed once, shared); gates 8-14 only apply to
+    non-financials, F8-F10 only to financials — a financial-track company is
+    simply never evaluated against 9/10/11/13/14 (excluded from
+    FIN_GATE_ORDER), not computed-and-ignored. `thresholds` is keyed by
+    UNDERESTIMATED_CHECKS'/UNDERESTIMATED_FIN_CHECKS' "key", falling back to
+    each check's own "default" for a missing key.
+
+    Returns {"nonfin": {gate_key: Series}, "fin": {gate_key: Series},
+    "nonfin_combined": Series, "fin_combined": Series}.
+    """
+
+    def thresh(key: str, checks: list[dict]) -> float:
+        if key in thresholds:
+            return thresholds[key]
+        return next(c["default"] for c in checks if c["key"] == key)
+
+    mcap = pd.to_numeric(universe["Market Cap (Cr)"], errors="coerce")
+    gate1 = scalar_metric_passes(mcap, thresh("mcap_floor", UNDERESTIMATED_CHECKS), "higher", inclusive=True)
+
+    rev_y1 = pd.to_numeric(universe["Rev Y1 (Cr)"], errors="coerce")
+    rev_y8 = pd.to_numeric(universe["Rev Y8 (Cr)"], errors="coerce")
+    net_y1 = pd.to_numeric(universe["Net Y1 (Cr)"], errors="coerce")
+    net_y8 = pd.to_numeric(universe["Net Y8 (Cr)"], errors="coerce")
+    cagr7_rev = cagr_series(rev_y1, rev_y8, 7)
+    cagr7_net = cagr_series(net_y1, net_y8, 7)
+
+    gate2 = pd.Series(pd.NA, index=universe.index, dtype=object)
+    gate2[cagr7_rev.notna() & cagr7_net.notna()] = True
+
+    gate3 = scalar_metric_passes(cagr7_rev, thresh("rev_growth", UNDERESTIMATED_CHECKS), "higher", inclusive=True)
+    gate4 = scalar_metric_passes(cagr7_net, thresh("net_growth", UNDERESTIMATED_CHECKS), "higher", inclusive=True)
+    gate5 = _consistency_gate(universe, "Rev", thresh("rev_consistency", UNDERESTIMATED_CHECKS))
+    gate6 = metric_moat_passes(
+        universe, "Net", pd.Series(0.0, index=universe.index), "higher", "all_years", years=7, unit="Cr"
+    )
+    gate7 = _consistency_gate(universe, "Net", thresh("profit_consistency", UNDERESTIMATED_CHECKS))
+
+    rev_ttm = pd.to_numeric(universe["Rev TTM (Cr)"], errors="coerce")
+    net_ttm = pd.to_numeric(universe["Net TTM (Cr)"], errors="coerce")
+    exp_ttm = pd.to_numeric(universe["Exp TTM (Cr)"], errors="coerce")
+    rev_prior_ttm = pd.to_numeric(universe["Rev Prior TTM (Cr)"], errors="coerce")
+    net_prior_ttm = pd.to_numeric(universe["Net Prior TTM (Cr)"], errors="coerce")
+
+    # Gate 8/F8: when all four TTM/Prior-TTM values exist but Prior TTM Net
+    # <= 0, this is a definite FAIL, not NA — the precondition exists to stop
+    # a loss-to-profit turnaround trivially satisfying "growth not stalled";
+    # since the data to evaluate it exists, the answer is real, not missing.
+    gate8 = pd.Series(pd.NA, index=universe.index, dtype=object)
+    has_gate8 = rev_ttm.notna() & net_ttm.notna() & rev_prior_ttm.notna() & net_prior_ttm.notna()
+    condition8 = (rev_ttm > rev_prior_ttm) & (net_ttm > net_prior_ttm) & (net_prior_ttm > 0)
+    gate8[has_gate8] = condition8[has_gate8]
+
+    gate_f8 = pd.Series(pd.NA, index=universe.index, dtype=object)
+    has_f8 = net_ttm.notna() & net_prior_ttm.notna()
+    condition_f8 = (net_ttm > net_prior_ttm) & (net_prior_ttm > 0)
+    gate_f8[has_f8] = condition_f8[has_f8]
+
+    cfo_cols7 = [f"CFO Y{y} (Cr)" for y in range(1, 8)]
+    net_cols7 = [f"Net Y{y} (Cr)" for y in range(1, 8)]
+    cfo_sum7 = universe[cfo_cols7].apply(pd.to_numeric, errors="coerce").sum(axis=1, min_count=7)
+    net_sum7 = universe[net_cols7].apply(pd.to_numeric, errors="coerce").sum(axis=1, min_count=7)
+    cash_backing_ratio = _safe_divide(cfo_sum7, net_sum7)
+    gate9 = scalar_metric_passes(
+        cash_backing_ratio, thresh("cash_backing", UNDERESTIMATED_CHECKS), "higher", inclusive=True
+    )
+
+    gate10 = metric_moat_passes(
+        universe, "ROCEExCash", pd.Series(thresh("roce", UNDERESTIMATED_CHECKS), index=universe.index),
+        "higher", "median", years=7, inclusive=True,
+    )
+
+    debt_equity = pd.to_numeric(universe["DebtEquity Latest (%)"], errors="coerce")
+    gate11 = scalar_metric_passes(
+        debt_equity, thresh("low_debt", UNDERESTIMATED_CHECKS) * 100, "lower", inclusive=True
+    )
+
+    # Same formula for both tracks (fresh_equity_pct), just a different
+    # threshold key/default per track (gate 12 vs F10).
+    fresh_equity_pct = _fresh_equity_pct(universe, years=7)
+    gate12 = scalar_metric_passes(
+        fresh_equity_pct, thresh("fresh_equity_nonfin", UNDERESTIMATED_CHECKS), "lower", inclusive=True
+    )
+
+    opm_cols10 = [f"OPM Y{y} (%)" for y in range(1, 11)]
+    opm_median10 = universe[opm_cols10].apply(pd.to_numeric, errors="coerce").median(axis=1)
+    ttm_opm = _safe_divide(rev_ttm - exp_ttm, rev_ttm) * 100
+    cyclical_threshold = thresh("cyclical_multiple", UNDERESTIMATED_CHECKS) * opm_median10
+    gate13 = scalar_metric_passes(ttm_opm, cyclical_threshold, "lower", inclusive=True)
+
+    # Gate 14: the one explicit house-convention exception — the spec says
+    # "fail if the denominator is <= 0", not "insufficient data" — so this is
+    # hand-written rather than routed through _safe_divide (which would mask
+    # a <=0 denominator to NaN) + scalar_metric_passes (which would read that
+    # NaN as pd.NA).
+    op_y1 = pd.to_numeric(universe["OP Y1 (Cr)"], errors="coerce")
+    oi_y1 = pd.to_numeric(universe["OI Y1 (Cr)"], errors="coerce")
+    denom14 = op_y1 + oi_y1
+    has_inputs14 = op_y1.notna() & oi_y1.notna()
+    gate14 = pd.Series(pd.NA, index=universe.index, dtype=object)
+    non_positive14 = has_inputs14 & (denom14 <= 0)
+    gate14[non_positive14] = False
+    positive14 = has_inputs14 & (denom14 > 0)
+    gate14[positive14] = (oi_y1[positive14] / denom14[positive14] * 100).le(thresh("one_off", UNDERESTIMATED_CHECKS))
+
+    gate_f9 = metric_moat_passes(
+        universe, "ROE", pd.Series(thresh("roe", UNDERESTIMATED_FIN_CHECKS), index=universe.index),
+        "higher", "median", years=7, inclusive=True,
+    )
+    gate_f10 = scalar_metric_passes(
+        fresh_equity_pct, thresh("fresh_equity_fin", UNDERESTIMATED_FIN_CHECKS), "lower", inclusive=True
+    )
+
+    nonfin = {
+        "mcap_floor": gate1, "history_window": gate2, "rev_growth": gate3, "net_growth": gate4,
+        "rev_consistency": gate5, "always_profitable": gate6, "profit_consistency": gate7,
+        "growth_not_stalled": gate8, "cash_backing": gate9, "roce": gate10, "low_debt": gate11,
+        "fresh_equity_nonfin": gate12, "cyclical_multiple": gate13, "one_off": gate14,
+    }
+    fin = {
+        "mcap_floor": gate1, "history_window": gate2, "rev_growth": gate3, "net_growth": gate4,
+        "rev_consistency": gate5, "always_profitable": gate6, "profit_consistency": gate7,
+        "profit_not_stalled_fin": gate_f8, "roe": gate_f9, "fresh_equity_fin": gate_f10,
+    }
+    nonfin_combined = reduce(and_tri_state, (nonfin[k] for k in NONFIN_GATE_ORDER))
+    fin_combined = reduce(and_tri_state, (fin[k] for k in FIN_GATE_ORDER))
+
+    return {"nonfin": nonfin, "fin": fin, "nonfin_combined": nonfin_combined, "fin_combined": fin_combined}
+
+
+def underestimated_funnel(universe: pd.DataFrame, thresholds: dict) -> pd.DataFrame:
+    """One row per gate (spec order, non-financial gates first then the 3
+    financial-only replacements appended), with the count of companies in
+    each track still eligible after that gate and every gate before it —
+    shows which rule is doing the cutting. Gates 1-7 are shared by both
+    tracks (identical Series, restricted to each track's own companies), so
+    they appear once with both tracks' counts side by side rather than being
+    duplicated across two separate funnel tables.
+    """
+    gates = underestimated_passes(universe, thresholds)
+    is_financial = universe["Sector"] == "Financial Services"
+
+    def remaining_counts(gate_dict: dict, order: list[str], mask: pd.Series) -> dict[str, int]:
+        cumulative = None
+        counts: dict[str, int] = {}
+        for key in order:
+            gate = gate_dict[key][mask]
+            cumulative = gate if cumulative is None else and_tri_state(cumulative, gate)
+            counts[key] = int((cumulative == True).sum())  # noqa: E712 (NA/False must not match)
+        return counts
+
+    nonfin_counts = remaining_counts(gates["nonfin"], NONFIN_GATE_ORDER, ~is_financial)
+    fin_counts = remaining_counts(gates["fin"], FIN_GATE_ORDER, is_financial)
+
+    ordered_keys = list(dict.fromkeys(NONFIN_GATE_ORDER + FIN_GATE_ORDER))
+    rows = [
+        {
+            "Gate": UNDERESTIMATED_GATE_LABELS[key],
+            "Non-financials remaining": nonfin_counts.get(key),
+            "Financials remaining": fin_counts.get(key),
+        }
+        for key in ordered_keys
+    ]
+    return pd.DataFrame(rows)
+
+
+def peer_median_with_fallback(universe: pd.DataFrame, value_col: str, min_companies: int = 5) -> pd.Series:
+    """Median of `value_col` among peers sharing the company's Basic
+    Industry, if that group has >= min_companies usable (non-NaN) values;
+    else its Industry; else its Sector (which almost always clears
+    min_companies). Computed over the WHOLE universe — every company with a
+    usable value counts, not just gate survivors — so a caller that wants
+    this only for survivors should slice the *result*, not `universe` itself.
+    `industry_scalar_thresholds` can't be reused for this: it hides its own
+    count-vs-min_companies decision internally (one level, a percentile, a
+    flat fallback), so there's no way to tell from outside whether a row used
+    the real quantile or its fallback — which is exactly what chaining a
+    3-level cascade needs to know.
+    """
+    values = pd.to_numeric(universe[value_col], errors="coerce")
+
+    def _median_and_count(group_col: str) -> tuple[pd.Series, pd.Series]:
+        grouped = values.groupby(universe[group_col])
+        return grouped.transform("median"), grouped.transform("count")
+
+    bi_median, bi_count = _median_and_count("Basic Industry")
+    industry_median, industry_count = _median_and_count("Industry")
+    sector_median, _sector_count = _median_and_count("Sector")
+
+    return bi_median.where(
+        bi_count >= min_companies, industry_median.where(industry_count >= min_companies, sector_median)
+    )
+
+
+def underestimated_ranking(universe: pd.DataFrame, thresholds: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Valuation + Cheapness ranking for every gate survivor, one frame per
+    track (non-financials use P/E, financials use P/B — different enough
+    valuation bases that a single combined frame would need awkward column
+    handling, and the UI shows them as two separate tables anyway).
+
+    Own P/E = Market Cap / Net TTM (only when Net TTM > 0) — not the Market
+    sheet's own PE, so every company is measured the same, TTM-anchored way.
+    Growth for PEG = min(CAGR7(Net), CAGR3(Net)) (falling back to whichever
+    side is non-NaN), NaN if the result is <= 0. Cheapness = rank(PEG) +
+    rank(Relative measure), both with na_option="bottom" — a NaN PEG *or* a
+    NaN Relative P/E (no peer group at any of the 3 levels has 5+ companies)
+    ranks last, by the same logic.
+    """
+    gates = underestimated_passes(universe, thresholds)
+    # underestimated_passes() computes both tracks' gates for every company
+    # (so compute_universe_screens can pick the right one per company's own
+    # Sector) — a company's *_combined verdict is only meaningful for its own
+    # track, so the Sector mask below is what actually keeps e.g. a
+    # non-financial company that happens to also clear every financial-track
+    # gate out of the Financials table.
+    is_financial = universe["Sector"] == "Financial Services"
+
+    mcap = pd.to_numeric(universe["Market Cap (Cr)"], errors="coerce")
+    net_ttm = pd.to_numeric(universe["Net TTM (Cr)"], errors="coerce")
+    net_worth1 = pd.to_numeric(universe["NetWorth Y1 (Cr)"], errors="coerce")
+    own_pe = _safe_divide(mcap, net_ttm).where(net_ttm > 0)
+    own_pb = _safe_divide(mcap, net_worth1).where(net_worth1 > 0)
+
+    rev_y1 = pd.to_numeric(universe["Rev Y1 (Cr)"], errors="coerce")
+    rev_y8 = pd.to_numeric(universe["Rev Y8 (Cr)"], errors="coerce")
+    net_y1 = pd.to_numeric(universe["Net Y1 (Cr)"], errors="coerce")
+    net_y4 = pd.to_numeric(universe["Net Y4 (Cr)"], errors="coerce")
+    net_y8 = pd.to_numeric(universe["Net Y8 (Cr)"], errors="coerce")
+    cagr7_rev = cagr_series(rev_y1, rev_y8, 7)
+    cagr7_net = cagr_series(net_y1, net_y8, 7)
+    cagr3_net = cagr_series(net_y1, net_y4, 3)
+    growth_for_peg = pd.concat([cagr7_net, cagr3_net], axis=1).min(axis=1, skipna=True)
+    growth_for_peg = growth_for_peg.where(growth_for_peg > 0)
+    peg = _safe_divide(own_pe, growth_for_peg)
+
+    peer_frame = universe.assign(_OwnPE=own_pe, _OwnPB=own_pb)
+    relative_pe = _safe_divide(own_pe, peer_median_with_fallback(peer_frame, "_OwnPE"))
+    relative_pb = _safe_divide(own_pb, peer_median_with_fallback(peer_frame, "_OwnPB"))
+
+    cfo_cols7 = [f"CFO Y{y} (Cr)" for y in range(1, 8)]
+    net_cols7 = [f"Net Y{y} (Cr)" for y in range(1, 8)]
+    cfo_sum7 = universe[cfo_cols7].apply(pd.to_numeric, errors="coerce").sum(axis=1, min_count=7)
+    net_sum7 = universe[net_cols7].apply(pd.to_numeric, errors="coerce").sum(axis=1, min_count=7)
+    cash_backing_pct = _safe_divide(cfo_sum7, net_sum7) * 100
+
+    roce_median7 = universe[[f"ROCEExCash Y{y} (%)" for y in range(1, 8)]].apply(
+        pd.to_numeric, errors="coerce"
+    ).median(axis=1)
+    roe_median7 = universe[[f"ROE Y{y} (%)" for y in range(1, 8)]].apply(
+        pd.to_numeric, errors="coerce"
+    ).median(axis=1)
+
+    base = pd.DataFrame(
+        {
+            "Symbol": universe["Symbol"],
+            "Basic Industry": universe["Basic Industry"],
+            "Market Cap (Cr)": mcap,
+            "Rev 7Y CAGR (%)": cagr7_rev,
+            "Net 7Y CAGR (%)": cagr7_net,
+            "CFO/Net (%)": cash_backing_pct,
+            "PEG": peg,
+            # A plain `<=`/`<` comparison against a NaN value evaluates to a
+            # real False in pandas/numpy, not NaN — explicitly masking back to
+            # NaN here is what makes style_tri_state show "—" instead of a
+            # misleading "✗ Fail" for a company with no computable PEG.
+            "PEG ≤ 1": (peg <= 1).where(peg.notna()),
+        },
+        index=universe.index,
+    )
+
+    def _finish(frame: pd.DataFrame, relative: pd.Series, relative_label: str) -> pd.DataFrame:
+        frame = frame.copy()
+        frame["Relative"] = relative.loc[frame.index]
+        frame["Below peer median"] = (frame["Relative"] < 1).where(frame["Relative"].notna())
+        frame["PEG Rank"] = frame["PEG"].rank(ascending=True, na_option="bottom")
+        frame["Relative Rank"] = frame["Relative"].rank(ascending=True, na_option="bottom")
+        frame["Cheapness"] = frame["PEG Rank"] + frame["Relative Rank"]
+        frame["Rank"] = frame["Cheapness"].rank(ascending=True, method="min")
+        frame = frame.rename(columns={"Relative": relative_label})
+        return frame.sort_values("Rank")
+
+    nonfin_frame = base.loc[(gates["nonfin_combined"] == True) & ~is_financial].copy()  # noqa: E712
+    nonfin_frame["ROCE ex-cash 7Y median (%)"] = roce_median7.loc[nonfin_frame.index]
+    nonfin_frame["Own P/E"] = own_pe.loc[nonfin_frame.index]
+    nonfin_frame = _finish(nonfin_frame, relative_pe, "Relative P/E")
+    nonfin_frame = nonfin_frame[
+        ["Symbol", "Basic Industry", "Market Cap (Cr)", "Rev 7Y CAGR (%)", "Net 7Y CAGR (%)",
+         "ROCE ex-cash 7Y median (%)", "CFO/Net (%)", "Own P/E", "Relative P/E", "PEG",
+         "Below peer median", "PEG ≤ 1", "Rank"]
+    ]
+
+    fin_frame = base.loc[(gates["fin_combined"] == True) & is_financial].copy()  # noqa: E712
+    fin_frame["ROE 7Y median (%)"] = roe_median7.loc[fin_frame.index]
+    fin_frame["Own P/B"] = own_pb.loc[fin_frame.index]
+    fin_frame = _finish(fin_frame, relative_pb, "Relative P/B")
+    fin_frame = fin_frame[
+        ["Symbol", "Basic Industry", "Market Cap (Cr)", "Rev 7Y CAGR (%)", "Net 7Y CAGR (%)",
+         "ROE 7Y median (%)", "CFO/Net (%)", "Own P/B", "Relative P/B", "PEG",
+         "Below peer median", "PEG ≤ 1", "Rank"]
+    ]
+
+    return nonfin_frame, fin_frame
+
+
 # Every screen evaluate_screens_for_company()/portfolio_screen_overlay() report,
 # in emission order — (Filter label, Group). A single source of truth so the
 # "symbol not in cache" branch and the portfolio overlay's column list can't
@@ -1731,6 +2933,8 @@ SCREEN_LABELS = (
     + [("Vantage", "Vantage")]
     + [("Magic Formula – Plain WC", "Magic Formula"), ("Magic Formula – Ex Cash", "Magic Formula")]
     + [("Relative Valuation (P/E)", "Valuation")]
+    + [("Market Share – Growing", "Market Share"), ("Market Share – Declining", "Market Share")]
+    + [("Underestimated", "Underestimated")]
 )
 
 
@@ -1853,7 +3057,135 @@ def compute_universe_screens(universe: pd.DataFrame, overrides: dict) -> dict:
         "min_market_cap": relval_min_mcap,
     }
 
+    ms_overrides = overrides.get("market_share", {})
+    ms_growing_threshold = ms_overrides.get("growing_threshold", 1.0)
+    ms_declining_threshold = ms_overrides.get("declining_threshold", -1.0)
+    ms_growing, ms_declining, ms_delta = market_share_movement_passes(
+        universe, growing_threshold=ms_growing_threshold, declining_threshold=ms_declining_threshold
+    )
+    result["market_share"] = {
+        "growing": ms_growing,
+        "declining": ms_declining,
+        "delta": ms_delta,
+        "growing_threshold": ms_growing_threshold,
+        "declining_threshold": ms_declining_threshold,
+    }
+
+    ue_overrides = overrides.get("underestimated", {})
+    ue_thresholds = {
+        check["key"]: ue_overrides.get(check["key"], check["default"])
+        for check in UNDERESTIMATED_CHECKS + UNDERESTIMATED_FIN_CHECKS
+    }
+    ue_gates = underestimated_passes(universe, ue_thresholds)
+    ue_is_financial = universe["Sector"] == "Financial Services"
+    ue_combined = ue_gates["nonfin_combined"].where(~ue_is_financial, ue_gates["fin_combined"])
+    result["underestimated"] = {
+        "gates": ue_gates,
+        "combined": ue_combined,
+        "thresholds": ue_thresholds,
+        "is_financial": ue_is_financial,
+    }
+
     return result
+
+
+def _underestimated_failure_detail(key: str, urow: pd.Series, thresholds: dict) -> str:
+    """Short human-readable reason one gate of the Underestimated screen
+    failed for one company, read from that company's own cached row. Most
+    gates are a single value-vs-threshold comparison; a handful (consistency
+    counts, the TTM-vs-prior-TTM checks, fresh equity, the cyclical-peak and
+    one-off checks) need their own phrasing since the failure isn't just that.
+    Only called when the gate's own tri-state verdict is a definite False —
+    every value this reads is therefore already known to be present.
+    """
+
+    def num(col: str) -> float:
+        return pd.to_numeric(pd.Series([urow[col]]), errors="coerce").iloc[0]
+
+    def thresh(k: str, checks: list[dict]) -> float:
+        if k in thresholds:
+            return thresholds[k]
+        return next(c["default"] for c in checks if c["key"] == k)
+
+    if key == "mcap_floor":
+        value, t = num("Market Cap (Cr)"), thresh(key, UNDERESTIMATED_CHECKS)
+        return f"Market Cap ₹{value:.2f} Cr is below the floor ₹{t:.2f} Cr"
+
+    if key in ("rev_growth", "net_growth"):
+        row = "Rev" if key == "rev_growth" else "Net"
+        cagr = _cagr_pct(num(f"{row} Y1 (Cr)"), num(f"{row} Y8 (Cr)"), 7)
+        label = "Revenue" if row == "Rev" else "Profit"
+        return f"{label} 7Y CAGR {cagr:.2f}% is below the threshold {thresh(key, UNDERESTIMATED_CHECKS):.2f}%"
+
+    if key in ("rev_consistency", "profit_consistency"):
+        row = "Rev" if key == "rev_consistency" else "Net"
+        values = [num(f"{row} Y{y} (Cr)") for y in range(1, 9)]
+        count = sum(1 for k in range(7) if values[k] > values[k + 1])
+        label = "Revenue" if row == "Rev" else "Profit"
+        return f"{label} rose in {count}/7 years, below the threshold {int(thresh(key, UNDERESTIMATED_CHECKS))}/7"
+
+    if key == "always_profitable":
+        losing_years = [y for y in range(1, 8) if not (num(f"Net Y{y} (Cr)") > 0)]
+        return f"Net Profit was not positive in year(s): {', '.join(f'Y{y}' for y in losing_years)}"
+
+    if key in ("growth_not_stalled", "profit_not_stalled_fin"):
+        net_ttm, net_prior = num("Net TTM (Cr)"), num("Net Prior TTM (Cr)")
+        if net_prior <= 0:
+            return f"Prior-year TTM Net Profit ₹{net_prior:.2f} Cr was not positive"
+        if key == "growth_not_stalled":
+            rev_ttm, rev_prior = num("Rev TTM (Cr)"), num("Rev Prior TTM (Cr)")
+            if not (rev_ttm > rev_prior):
+                return f"TTM Revenue ₹{rev_ttm:.2f} Cr is not above the prior TTM ₹{rev_prior:.2f} Cr"
+        return f"TTM Net Profit ₹{net_ttm:.2f} Cr is not above the prior TTM ₹{net_prior:.2f} Cr"
+
+    if key == "cash_backing":
+        cfo_sum = sum(num(f"CFO Y{y} (Cr)") for y in range(1, 8))
+        net_sum = sum(num(f"Net Y{y} (Cr)") for y in range(1, 8))
+        ratio = cfo_sum / net_sum if net_sum else float("nan")
+        return f"7Y CFO/Net {ratio:.2f} is below the threshold {thresh(key, UNDERESTIMATED_CHECKS):.2f}"
+
+    if key == "roce":
+        values = pd.to_numeric(urow[[f"ROCEExCash Y{y} (%)" for y in range(1, 8)]], errors="coerce")
+        return failure_detail(values, thresh(key, UNDERESTIMATED_CHECKS), "higher", "median")
+
+    if key == "low_debt":
+        value, t = num("DebtEquity Latest (%)"), thresh(key, UNDERESTIMATED_CHECKS) * 100
+        return f"Debt/Equity {value:.2f}% is above the threshold {t:.2f}%"
+
+    if key in ("fresh_equity_nonfin", "fresh_equity_fin"):
+        checks = UNDERESTIMATED_CHECKS if key == "fresh_equity_nonfin" else UNDERESTIMATED_FIN_CHECKS
+        net_worth1, net_worth8 = num("NetWorth Y1 (Cr)"), num("NetWorth Y8 (Cr)")
+        net_sum = sum(num(f"Net Y{y} (Cr)") for y in range(1, 8))
+        fresh_equity = max(0.0, (net_worth1 - net_worth8) - net_sum)
+        pct = fresh_equity / net_worth1 * 100 if net_worth1 else float("nan")
+        return f"Fresh equity {pct:.2f}% of NetWorth is above the threshold {thresh(key, checks):.2f}%"
+
+    if key == "cyclical_multiple":
+        opm_median = pd.Series([num(f"OPM Y{y} (%)") for y in range(1, 11)]).median()
+        rev_ttm, exp_ttm = num("Rev TTM (Cr)"), num("Exp TTM (Cr)")
+        ttm_opm = (rev_ttm - exp_ttm) / rev_ttm * 100 if rev_ttm else float("nan")
+        multiple = thresh(key, UNDERESTIMATED_CHECKS)
+        return (
+            f"TTM OPM {ttm_opm:.2f}% is above {multiple:.2f}x the 10Y median OPM "
+            f"{opm_median:.2f}% ({multiple * opm_median:.2f}%)"
+        )
+
+    if key == "one_off":
+        op_y1, oi_y1 = num("OP Y1 (Cr)"), num("OI Y1 (Cr)")
+        denom = op_y1 + oi_y1
+        if denom <= 0:
+            return f"Op. Profit + Other Income ₹{denom:.2f} Cr is not positive"
+        ratio = oi_y1 / denom * 100
+        return (
+            f"Other income is {ratio:.2f}% of (Op. Profit + Other Income), "
+            f"above the threshold {thresh(key, UNDERESTIMATED_CHECKS):.2f}%"
+        )
+
+    if key == "roe":
+        values = pd.to_numeric(urow[[f"ROE Y{y} (%)" for y in range(1, 8)]], errors="coerce")
+        return failure_detail(values, thresh(key, UNDERESTIMATED_FIN_CHECKS), "higher", "median")
+
+    return "fails"
 
 
 def evaluate_screens_for_company(universe: pd.DataFrame, symbol: str, overrides: dict) -> pd.DataFrame:
@@ -2110,6 +3442,38 @@ def evaluate_screens_for_company(universe: pd.DataFrame, symbol: str, overrides:
 
     rows.append(("Relative Valuation (P/E)", "Valuation", relval_passes, relval_detail))
 
+    ms = shared["market_share"]
+    ms_delta_val = ms["delta"].loc[idx]
+    for label, key, threshold, cmp_word in [
+        ("Market Share – Growing", "growing", ms["growing_threshold"], "above"),
+        ("Market Share – Declining", "declining", ms["declining_threshold"], "below"),
+    ]:
+        ms_passes = ms[key].loc[idx]
+        if pd.isna(ms_passes):
+            ms_detail = "not enough peer data in this Basic Industry"
+        elif ms_passes:
+            ms_detail = "—"
+        else:
+            ms_detail = f"Share Δ {ms_delta_val:+.2f}pp is not {cmp_word} the threshold {threshold:+.2f}pp"
+        rows.append((label, "Market Share", ms_passes, ms_detail))
+
+    ue = shared["underestimated"]
+    ue_passes = ue["combined"].loc[idx]
+    if pd.isna(ue_passes):
+        ue_detail = "not enough history"
+    elif ue_passes:
+        ue_detail = "—"
+    else:
+        ue_is_financial = ue["is_financial"].loc[idx]
+        order = FIN_GATE_ORDER if ue_is_financial else NONFIN_GATE_ORDER
+        gate_dict = ue["gates"]["fin"] if ue_is_financial else ue["gates"]["nonfin"]
+        first_failed = next(key for key in order if gate_dict[key].loc[idx] is False)
+        ue_detail = (
+            f"{UNDERESTIMATED_GATE_LABELS[first_failed]}: "
+            f"{_underestimated_failure_detail(first_failed, urow, ue['thresholds'])}"
+        )
+    rows.append(("Underestimated", "Underestimated", ue_passes, ue_detail))
+
     return pd.DataFrame(rows, columns=columns)
 
 
@@ -2165,6 +3529,11 @@ def portfolio_screen_overlay(universe: pd.DataFrame, holdings: pd.DataFrame, ove
             row[label] = bool(ranked.loc[idx, "Magic Rank"] <= 10) if idx in ranked.index else pd.NA
 
         row["Relative Valuation (P/E)"] = shared["relative_valuation"]["passes"].loc[idx]
+
+        row["Market Share – Growing"] = shared["market_share"]["growing"].loc[idx]
+        row["Market Share – Declining"] = shared["market_share"]["declining"].loc[idx]
+
+        row["Underestimated"] = shared["underestimated"]["combined"].loc[idx]
 
         rows.append(row)
 
