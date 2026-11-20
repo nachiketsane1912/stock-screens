@@ -156,5 +156,5 @@ For a deeper dive into how each metric and screen is computed, see `CLAUDE.md`.
 
 ## Notes
 
-- `Raw data.xlsx` and the generated `universe_cache.csv` / `ssgr_screen_cache.csv` are gitignored — they're either personal data or regenerable, not source code.
+- Every Excel file (`*.xlsx`, `*.xlsm`, `*.xls`, including `Raw data.xlsx` and Excel's `~$` lock files), the `screen_history/` snapshot folder, and the generated `universe_cache.csv` / `ssgr_screen_cache.csv` are gitignored — they're either personal data or regenerable, not source code.
 - If the workbook's data changes (new year, new companies) or the app's screen logic changes, click **Refresh** on the Screens page to recompute the cache — otherwise a schema mismatch will raise an error.
