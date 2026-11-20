@@ -2,4 +2,5 @@ streamlit
 pandas
 openpyxl
 altair
+scipy
 pytest
