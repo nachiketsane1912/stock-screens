@@ -2,6 +2,7 @@ import pandas as pd
 import streamlit as st
 
 from charts import render_grouped_bar_chart, render_trend_chart
+from layout import section
 from data_loader import (
     CPI_BASKET_CATEGORIES,
     annual_period_labels,
@@ -44,7 +45,7 @@ if table.empty:
     st.info("The `Macro` sheet has no data yet.")
     st.stop()
 
-st.markdown("**Trends**")
+st.subheader("Trends")
 
 st.caption("Growth & Activity")
 growth_cols = st.columns(2)
@@ -67,14 +68,14 @@ for i, (title, frame) in enumerate(other_trend_charts):
         render_trend_chart(frame)
 
 snapshot = macro_latest_snapshot(table)
-st.markdown("**Latest snapshot**")
+section("Latest snapshot")
 st.dataframe(
     style_diverging(snapshot.style, ["Change (%)"]),
     use_container_width=True,
     hide_index=True,
 )
 
-st.markdown("**CPI basket breakdown**")
+section("CPI basket breakdown")
 basket_ranking = cpi_basket_ranking(table)
 st.dataframe(
     style_diverging(basket_ranking.style, ["Change (%)"]),
@@ -94,7 +95,7 @@ with st.expander("CPI basket trends (YoY %)"):
             st.caption(category)
             render_trend_chart(macro_yoy_frame(table, [category]))
 
-st.markdown("**PMI status**")
+section("PMI status")
 pmi_cols = st.columns(2)
 for i, label in enumerate(["Manufacturing PMI", "Services PMI"]):
     match = snapshot.loc[snapshot["Parameter"] == label, "Latest Value"]
@@ -120,12 +121,12 @@ else:
     period_labels = annual_period_labels(sheets, years=10)
     bottom_up = bottom_up_aggregate_table(universe, period_labels)
 
-    st.markdown("**Aggregate trends**")
+    st.subheader("Aggregate trends")
     bu_cols = st.columns(2)
     for i, (title, cols) in enumerate(BOTTOM_UP_TREND_CHARTS):
         with bu_cols[i % 2]:
             st.caption(title)
             render_trend_chart(bottom_up[cols], x_field="FY", x_type="N")
 
-    st.markdown("**Borrowings vs Net Block (₹ Cr, aggregate)**")
+    section("Borrowings vs Net Block (₹ Cr, aggregate)")
     render_grouped_bar_chart(bottom_up_borr_vs_nb(universe, period_labels))

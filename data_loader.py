@@ -3477,7 +3477,9 @@ def evaluate_screens_for_company(universe: pd.DataFrame, symbol: str, overrides:
     return pd.DataFrame(rows, columns=columns)
 
 
-def portfolio_screen_overlay(universe: pd.DataFrame, holdings: pd.DataFrame, overrides: dict | None = None) -> pd.DataFrame:
+def portfolio_screen_overlay(
+    universe: pd.DataFrame, holdings: pd.DataFrame, overrides: dict | None = None, shared: dict | None = None
+) -> pd.DataFrame:
     """Every screen's pass/fail for every portfolio holding — one row per
     holding, one column per screen (the same labels SCREEN_LABELS/
     evaluate_screens_for_company use), plus a "Screens Passed" count (reuses
@@ -3490,19 +3492,30 @@ def portfolio_screen_overlay(universe: pd.DataFrame, holdings: pd.DataFrame, ove
     reruns in a single page render. A holding symbol not present in `universe`
     gets pd.NA for every screen, mirroring evaluate_screens_for_company's own
     not-found branch.
+
+    `shared` lets a caller that already ran compute_universe_screens() (with
+    the same `overrides`) pass its result in rather than recomputing it — the
+    screen-history snapshot (history.build_screen_snapshot) needs both this
+    matrix and the scores/ranks in that same result.
     """
     overrides = overrides or {}
-    shared = compute_universe_screens(universe, overrides)
+    if shared is None:
+        shared = compute_universe_screens(universe, overrides)
     screen_columns = [label for label, _ in SCREEN_LABELS]
+
+    # First universe row per Symbol, built once — a per-holding boolean scan
+    # would be O(n^2) when `holdings` is the whole universe (the snapshot).
+    first_index: dict = {}
+    for idx, symbol in universe["Symbol"].items():
+        first_index.setdefault(symbol, idx)
 
     rows = []
     for symbol in holdings["Symbol"]:
-        match = universe.index[universe["Symbol"] == symbol]
-        if len(match) == 0:
+        if symbol not in first_index:
             rows.append({"Symbol": symbol, **{label: pd.NA for label in screen_columns}})
             continue
 
-        idx = match[0]
+        idx = first_index[symbol]
         row: dict = {"Symbol": symbol, "SSGR": universe.loc[idx, "SSGR Passes"]}
 
         for key, config in MOAT_METRIC_CONFIG.items():

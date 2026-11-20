@@ -19,6 +19,7 @@ A Streamlit app for exploring the fundamentals of a universe of stocks (quarterl
   - Moats thresholds default to your own industry peers' percentile, with a manual override slider; every other screen uses fixed/manual thresholds only (no industry-relative option). Click any row in a results table to jump straight to that company in the Data Explorer.
   - **Data Explorer** also shows a **Filters** section: every screen's pass/fail verdict for the one company you're viewing, with the specific reason for any failure.
   - An optional **Market** sheet (see below) supplies live Price/P·E/Market Cap, used by the Vijay Malik and Net-Net screens and shown on the Data Explorer page.
+- **Track Record** — how each screen's past picks actually did. Every screen's verdicts are saved as a dated monthly snapshot (see *Saving a monthly snapshot* below); this page measures each list's later return (change in Market Cap, so share splits don't distort it) over 1/3/6/12 months or to today, against an equal-weighted benchmark of similarly sized companies, with hit rate, excess return and how many picks went missing. Fewer than 12 monthly snapshots is too little data to judge a screen.
 - **Portfolio** — your own holdings (from an optional **Portfolio** sheet, see below): Current Value, Gain/Loss, Gain (%) and portfolio-weight per holding, computed automatically, plus total Invested/Current Value/Gain summary metrics, a Current-Value-weighted overall Portfolio PE (sourced from the optional **Market** sheet), and an allocation chart. Click a row to jump to that company in the Data Explorer.
 - **Macro** — trend charts (Growth & Activity, Prices, PMI, External) built from the **Macro** sheet, a latest-snapshot table (latest/prior reading and change for every parameter), a CPI basket breakdown ranked by cumulative change since the earliest available reading, and a Manufacturing/Services PMI Expansion/Contraction status.
 
@@ -42,6 +43,10 @@ streamlit run app.py
 ```
 
 This opens the app at `http://localhost:8501`. The first time you open the **Screens** page, it computes results across the whole universe of companies (~1 minute for ~2000 companies) and caches them to `universe_cache.csv`; every later visit loads instantly from that cache until you click **Refresh**.
+
+### Saving a monthly snapshot
+
+Once a month, ideally right after re-pasting the `Market` sheet, open **Screens** and click **Save monthly snapshot**. It records every screen's verdict for every company, with that day's Market Caps and the thresholds currently set on the page, to `screen_history/`. The **Track Record** page needs at least two snapshots (a month or more apart) before it shows anything useful. Nothing is saved automatically, and past snapshots can't be back-filled — the workbook has no historical market caps.
 
 ### Run the tests
 
@@ -144,10 +149,14 @@ data_loader.py             # all data loading, reshaping, and derived-metric/scr
 pages/
   data_explorer.py          # per-company exploration page
   screens.py                 # universe-wide screens page (SSGR, Moats, Nalanda's F, CCP, Vijay Malik, Vijay Malik Pro, Net-Net, Vantage, Magic Formula)
+  track_record.py             # how each screen's past picks performed (from screen_history/)
   portfolio.py                # your own portfolio holdings page
   macro.py                     # macro indicators page (trends, snapshot, CPI basket, PMI status)
 tests/
   test_data_loader.py        # unit + integration tests, using hand-built synthetic sheets
+  test_history.py            # screen history + overrides tests
+history.py                  # screen-history snapshots and track-record return math
+overrides.py                # resolves every screen's current thresholds from session state
 requirements.txt
 CLAUDE.md                   # detailed architecture notes (formulas, caching, etc.)
 ```

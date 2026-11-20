@@ -2,6 +2,8 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
+from tables import STATUS_CRITICAL, STATUS_GOOD, STATUS_MUTED
+
 CHART_HEIGHT = 280
 SERIES_COLOR_SCHEME = "set2"
 SEQUENTIAL_COLOR_SCHEME = "blues"
@@ -47,12 +49,21 @@ def render_trend_chart(frame: pd.DataFrame, x_field: str = "Date", x_type: str =
     st.altair_chart(chart, use_container_width=True)
 
 
-def render_grouped_bar_chart(frame: pd.DataFrame) -> None:
+def render_grouped_bar_chart(
+    frame: pd.DataFrame, color_domain: list | None = None, color_range: list | None = None
+) -> None:
     """Grouped bar chart: one FY on the x-axis, each of `frame`'s columns
     as its own bar offset side-by-side within that FY (Altair's xOffset —
     the native grouped-bar idiom; st.bar_chart only stacks, it can't group).
     Rounded bar tops and hover tooltips, on the same palette as the trend
     charts, for visual consistency across the app.
+
+    `color_domain`/`color_range` (both or neither) override the default
+    `SERIES_COLOR_SCHEME` with an explicit category->color mapping, same
+    convention as `render_scatter_chart` — for a caller whose series already
+    have an established color elsewhere on the page (e.g. the Industries
+    page's Life Cycle Summary reusing the same phase colors as its Deep
+    dive's phase timeline) rather than an arbitrary palette assignment.
     """
     if frame.dropna(how="all").empty:
         st.caption("Not enough history")
@@ -62,6 +73,11 @@ def render_grouped_bar_chart(frame: pd.DataFrame) -> None:
     long.index.name = "FY"
     long = long.reset_index().melt(id_vars="FY", var_name="Series", value_name="Value").dropna(subset=["Value"])
 
+    color_scale = (
+        alt.Scale(domain=color_domain, range=color_range)
+        if color_domain is not None and color_range is not None
+        else alt.Scale(scheme=SERIES_COLOR_SCHEME)
+    )
     chart = (
         alt.Chart(long)
         .mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
@@ -69,7 +85,7 @@ def render_grouped_bar_chart(frame: pd.DataFrame) -> None:
             x=alt.X("FY:N", title=None, sort=list(frame.index)),
             xOffset=alt.XOffset("Series:N"),
             y=alt.Y("Value:Q", title=None),
-            color=alt.Color("Series:N", title=None, scale=alt.Scale(scheme=SERIES_COLOR_SCHEME)),
+            color=alt.Color("Series:N", title=None, scale=color_scale),
             tooltip=["FY", "Series", "Value"],
         )
         .properties(height=CHART_HEIGHT)
@@ -77,11 +93,19 @@ def render_grouped_bar_chart(frame: pd.DataFrame) -> None:
     st.altair_chart(chart, use_container_width=True)
 
 
-def render_bar_chart(series: pd.Series, highlight_top: int = 3) -> None:
-    """Single-series bar chart, sorted descending by value, with the top
-    `highlight_top` bars picked out in an accent color (a "podium" look) and
-    every bar carrying a hover tooltip — replaces st.bar_chart, which can't
-    sort, highlight, or show a tooltip, and only draws flat, single-color bars.
+def render_bar_chart(series: pd.Series, highlight_top: int = 3, diverging: bool = False) -> None:
+    """Single-series bar chart, sorted descending by value, with a hover
+    tooltip on every bar — replaces st.bar_chart, which can't sort, color by
+    a rule, or show a tooltip, and only draws flat, single-color bars.
+
+    Default coloring is a "podium" look: the top `highlight_top` bars picked
+    out in an accent color against a neutral blue for the rest — for a
+    ranking (Allocation, Industry exposure), where "biggest" is what matters.
+
+    `diverging=True` colors every bar green/red/gray by sign instead (the
+    same status palette `tables.py`'s `style_diverging` already uses for
+    gain/loss *tables*) — for a gain/loss metric like Share Δ, where the
+    sign is what matters, not the rank.
     """
     if series.dropna().empty:
         st.caption("Not enough data")
@@ -95,7 +119,21 @@ def render_bar_chart(series: pd.Series, highlight_top: int = 3) -> None:
         .sort_values("Value", ascending=False)
         .reset_index(drop=True)
     )
-    frame["Highlight"] = frame.index < highlight_top
+
+    if diverging:
+        frame["Sign"] = frame["Value"].apply(lambda v: "Positive" if v > 0 else ("Negative" if v < 0 else "Flat"))
+        color = alt.Color(
+            "Sign:N",
+            scale=alt.Scale(domain=["Positive", "Negative", "Flat"], range=[STATUS_GOOD, STATUS_CRITICAL, STATUS_MUTED]),
+            legend=None,
+        )
+    else:
+        frame["Highlight"] = frame.index < highlight_top
+        color = alt.Color(
+            "Highlight:N",
+            scale=alt.Scale(domain=[True, False], range=[HIGHLIGHT_COLOR, BASE_COLOR]),
+            legend=None,
+        )
 
     chart = (
         alt.Chart(frame)
@@ -103,11 +141,7 @@ def render_bar_chart(series: pd.Series, highlight_top: int = 3) -> None:
         .encode(
             x=alt.X(f"{x_field}:N", title=None, sort="-y"),
             y=alt.Y("Value:Q", title=None),
-            color=alt.Color(
-                "Highlight:N",
-                scale=alt.Scale(domain=[True, False], range=[HIGHLIGHT_COLOR, BASE_COLOR]),
-                legend=None,
-            ),
+            color=color,
             tooltip=[x_field, "Value"],
         )
         .properties(height=CHART_HEIGHT)
@@ -156,6 +190,72 @@ def render_scatter_chart(
         encoding["color"] = alt.Color(f"{color_field}:N", title=None, scale=alt.Scale(**scale_kwargs))
 
     chart = alt.Chart(frame).mark_circle(opacity=0.55).encode(**encoding).properties(height=CHART_HEIGHT)
+    st.altair_chart(chart, use_container_width=True)
+
+
+def render_frontier_chart(frontier: pd.DataFrame, holdings_points: pd.DataFrame, portfolio_point: dict) -> None:
+    """Portfolio's Efficient Frontier chart: the long-only minimum-variance
+    curve (a line), the individual holdings used to build it (a muted
+    scatter, for context), and the portfolio's own actual-weights point
+    (one highlighted mark) — three layers on the same Volatility/Return
+    axes, sharing one legend via a common "Series" field/color scale so
+    Altair merges them automatically. `Holdings` uses the neutral
+    STATUS_MUTED (context, not the headline); `Your Portfolio` reuses
+    HIGHLIGHT_COLOR, the same accent already used elsewhere in this app to
+    pick the user's own position out of a backdrop (e.g. the Insights tab's
+    portfolio markers over the universe score distribution).
+
+    `holdings_points` (Symbol/Return (%)/Volatility (%)) and
+    `portfolio_point` (a dict with NaN-able `return_pct`/`volatility_pct`)
+    are both optional context layers — each is only drawn if it has usable
+    data, so a thin/degenerate case still shows whatever is available.
+    """
+    if frontier.empty:
+        st.caption("Not enough data")
+        return
+
+    color_scale = alt.Scale(
+        domain=["Efficient Frontier", "Holdings", "Your Portfolio"], range=[BASE_COLOR, STATUS_MUTED, HIGHLIGHT_COLOR]
+    )
+    x_enc = alt.X("Volatility (%):Q", scale=alt.Scale(zero=False))
+    y_enc = alt.Y("Return (%):Q", scale=alt.Scale(zero=False))
+
+    layers = [
+        alt.Chart(frontier.assign(Series="Efficient Frontier"))
+        .mark_line(strokeWidth=2.5, interpolate="monotone")
+        .encode(x=x_enc, y=y_enc, color=alt.Color("Series:N", title=None, scale=color_scale))
+    ]
+
+    if holdings_points is not None and not holdings_points.empty:
+        layers.append(
+            alt.Chart(holdings_points.assign(Series="Holdings"))
+            .mark_circle(size=60, opacity=0.6)
+            .encode(
+                x=x_enc,
+                y=y_enc,
+                color=alt.Color("Series:N", title=None, scale=color_scale),
+                tooltip=["Symbol", "Return (%)", "Volatility (%)"],
+            )
+        )
+
+    if pd.notna(portfolio_point.get("return_pct")) and pd.notna(portfolio_point.get("volatility_pct")):
+        portfolio_frame = pd.DataFrame([{
+            "Return (%)": portfolio_point["return_pct"],
+            "Volatility (%)": portfolio_point["volatility_pct"],
+            "Series": "Your Portfolio",
+        }])
+        layers.append(
+            alt.Chart(portfolio_frame)
+            .mark_point(size=180, filled=True, shape="diamond")
+            .encode(
+                x=x_enc,
+                y=y_enc,
+                color=alt.Color("Series:N", title=None, scale=color_scale),
+                tooltip=["Return (%)", "Volatility (%)"],
+            )
+        )
+
+    chart = alt.layer(*layers).properties(height=CHART_HEIGHT)
     st.altair_chart(chart, use_container_width=True)
 
 

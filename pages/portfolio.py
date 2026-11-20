@@ -1,20 +1,28 @@
 import pandas as pd
 import streamlit as st
 
-from charts import render_bar_chart, render_trend_chart
+from charts import render_bar_chart, render_frontier_chart, render_trend_chart
+from layout import section
+from overrides import resolve_overrides
 from data_loader import (
-    MOAT_METRIC_CONFIG,
-    VIJAY_MALIK_CHECKS,
-    VIJAY_MALIK_PRO_CHECKS,
+    annualized_mean_covariance,
+    efficient_frontier_from_returns,
     load_raw,
     load_universe_cache,
     merge_market_data,
+    minimum_variance_weights,
+    optimal_shrinkage_intensity,
     portfolio_fundamentals,
+    portfolio_current_weights,
+    portfolio_frontier_point,
     portfolio_industry_exposure,
+    portfolio_market_share,
     portfolio_metric_trend,
+    portfolio_price_returns,
     portfolio_screen_overlay,
     portfolio_view,
     portfolio_weighted_pe,
+    risk_parity_weights,
 )
 from tables import style_diverging, style_tri_state, tri_state_column_config
 
@@ -49,169 +57,315 @@ col3.metric("Gain/Loss", f"₹{total_gain:,.2f}")
 col4.metric("Gain (%)", f"{total_gain_pct:.2f}%" if pd.notna(total_gain_pct) else "—")
 col5.metric("Portfolio PE", f"{portfolio_pe:.2f}" if pd.notna(portfolio_pe) else "—")
 
-st.markdown("**Fundamentals**")
+# Computed once, before the tabs below, since Quality and Diversification both read it.
 universe = load_universe_cache()
 if universe is not None:
     universe = merge_market_data(universe, sheets)
-if universe is None:
-    st.info("Open the Screens page once to build the fundamentals cache.")
-else:
-    fundamentals = portfolio_fundamentals(holdings, universe)
-    nalanda = fundamentals[fundamentals["Metric"] == "Nalanda's F (ROCE ex-cash)"].iloc[0]
-    f1, f2 = st.columns(2)
-    f1.metric("Median Nalanda's F", f"{nalanda['Median']:.2f}%" if pd.notna(nalanda["Median"]) else "—")
-    f2.metric("Weighted Nalanda's F", f"{nalanda['Weighted Avg']:.2f}%" if pd.notna(nalanda["Weighted Avg"]) else "—")
-    st.dataframe(
-        fundamentals.style.format({"Median": "{:.2f}", "Weighted Avg": "{:.2f}"}, na_rep="—"),
+
+holdings_tab, quality_tab, diversification_tab, optimization_tab = st.tabs(
+    ["Holdings", "Quality", "Diversification", "Optimization"]
+)
+
+with holdings_tab:
+    st.subheader("Holdings")
+    search = st.text_input("Search by symbol or industry")
+    filtered = holdings.sort_values("Current Value", ascending=False)
+    if search:
+        mask = filtered["Symbol"].str.contains(search, case=False, na=False) | filtered["Industry"].str.contains(
+            search, case=False, na=False
+        )
+        filtered = filtered[mask]
+
+    st.caption(f"{len(filtered)} of {len(holdings)} holdings")
+
+    holdings_styler = style_diverging(filtered.style, ["Gain/Loss", "Gain (%)"])
+    event = st.dataframe(
+        holdings_styler,
         use_container_width=True,
         hide_index=True,
-    )
-    st.caption(
-        "Latest completed FY. Weighted by Current Value. Holdings missing a value are excluded per metric."
-    )
-
-st.markdown("**Trends**")
-if universe is None:
-    st.info("Open the Screens page once to build the fundamentals cache.")
-else:
-    trend_options = {
-        "ROCE": "ROCE",
-        "Nalanda's F (ROCE ex-cash)": "ROCEExCash",
-        "Operating Margin": "OPM",
-        "Net Margin": "NPM",
-        "ROE": "ROE",
-    }
-    trend_label = st.selectbox("Metric", list(trend_options.keys()), key="portfolio_trend_metric")
-    trend_series = portfolio_metric_trend(holdings, universe, trend_options[trend_label])
-    trend_frame = pd.DataFrame({trend_label: trend_series.iloc[::-1]})
-    render_trend_chart(trend_frame, x_field="Year", x_type="N")
-    st.caption(
-        "Current Value-weighted average across holdings, oldest (Y10) to latest completed FY (Y1). "
-        "Holdings missing a value for a given year are excluded and weights renormalized — same convention "
-        "as the Fundamentals table above, just shown across all 10 years instead of just the latest."
-    )
-
-st.markdown("**Allocation**")
-allocation = holdings.sort_values("Current Value", ascending=False).set_index("Symbol")["Current Value"]
-render_bar_chart(allocation)
-
-st.markdown("**Industry exposure**")
-exposure = portfolio_industry_exposure(holdings)
-top = exposure.iloc[0]
-e1, e2 = st.columns(2)
-e1.metric("Industries", f"{len(exposure)}")
-e2.metric("Largest industry", f"{top['Industry']} ({top['Weight (%)']:.1f}%)" if pd.notna(top["Weight (%)"]) else "—")
-render_bar_chart(exposure.set_index("Industry")["Weight (%)"])
-exposure_styler = exposure.style.format(
-    {"Current Value": "{:,.2f}", "Weight (%)": "{:.2f}", "Gain (%)": "{:.2f}"}, na_rep="—"
-)
-st.dataframe(
-    style_diverging(exposure_styler, ["Gain (%)"]),
-    use_container_width=True,
-    hide_index=True,
-)
-
-st.markdown("**Holdings**")
-search = st.text_input("Search by symbol or industry")
-filtered = holdings.sort_values("Current Value", ascending=False)
-if search:
-    mask = filtered["Symbol"].str.contains(search, case=False, na=False) | filtered["Industry"].str.contains(
-        search, case=False, na=False
-    )
-    filtered = filtered[mask]
-
-st.caption(f"{len(filtered)} of {len(holdings)} holdings")
-
-holdings_styler = style_diverging(filtered.style, ["Gain/Loss", "Gain (%)"])
-event = st.dataframe(
-    holdings_styler,
-    use_container_width=True,
-    hide_index=True,
-    on_select="rerun",
-    selection_mode="single-row",
-    key="portfolio_table",
-    column_config={
-        "Invested": st.column_config.NumberColumn(format="₹ %,.2f"),
-        "CMP": st.column_config.NumberColumn(format="₹ %,.2f"),
-        "Current Value": st.column_config.NumberColumn(format="₹ %,.2f"),
-        "Gain/Loss": st.column_config.NumberColumn(format="₹ %,.2f"),
-        "Gain (%)": st.column_config.NumberColumn(format="%.2f%%"),
-        "Weight (%)": st.column_config.NumberColumn(format="%.2f%%"),
-        "PE": st.column_config.NumberColumn(format="%.2f"),
-    },
-)
-if event.selection.rows:
-    st.session_state["jump_to_symbol"] = filtered.iloc[event.selection.rows[0]]["Symbol"]
-    st.switch_page("pages/data_explorer.py")
-
-st.markdown("**Screens**")
-if universe is None:
-    st.info("Open the Screens page once to build the fundamentals cache.")
-else:
-    # Reads the same plain "_saved" shadow keys pages/screens.py's widgets copy
-    # themselves into on every run, not the raw widget-bound keys — same
-    # cross-page-sync fix as pages/data_explorer.py's Filters section.
-    overrides = {
-        key: {
-            "use_industry": st.session_state.get(f"{key}_use_industry_saved", True),
-            "manual": st.session_state.get(f"{key}_manual_saved", int(config["default"])),
-        }
-        for key, config in MOAT_METRIC_CONFIG.items()
-    }
-    overrides["ccp"] = {
-        "roce": st.session_state.get("ccp_roce_threshold_saved", 15),
-        "growth": st.session_state.get("ccp_growth_threshold_saved", 10),
-        "years": st.session_state.get("ccp_years_saved", 10),
-    }
-    overrides["vijay_malik"] = {
-        check["key"]: st.session_state.get(f"vm_{check['key']}_saved", check["default"])
-        for check in VIJAY_MALIK_CHECKS
-    }
-    overrides["vijay_malik_pro"] = {}
-    for check in VIJAY_MALIK_PRO_CHECKS:
-        vmp_key = check["key"]
-        if check["type"] == "range":
-            overrides["vijay_malik_pro"][f"{vmp_key}_min"] = st.session_state.get(
-                f"vmpro_{vmp_key}_min_saved", check["default_min"]
-            )
-            overrides["vijay_malik_pro"][f"{vmp_key}_max"] = st.session_state.get(
-                f"vmpro_{vmp_key}_max_saved", check["default_max"]
-            )
-        else:
-            overrides["vijay_malik_pro"][vmp_key] = st.session_state.get(f"vmpro_{vmp_key}_saved", check["default"])
-    overrides["net_net"] = {"min_mcap": st.session_state.get("net_net_min_mcap_saved", 0.0)}
-    overrides["vantage"] = {
-        "decay": st.session_state.get("vantage_decay_saved", 0.85),
-        "rate": st.session_state.get("vantage_rate_saved", 0.10),
-        "min_threshold": st.session_state.get("vantage_min_threshold_saved", 0.0),
-        "max_threshold": st.session_state.get("vantage_max_threshold_saved", 1.0),
-    }
-    overrides["magic_formula"] = {
-        "min_market_cap": st.session_state.get("magic_formula_min_market_cap_saved", 5000.0),
-    }
-    overrides["relative_valuation"] = {
-        "percentile": st.session_state.get("relval_percentile_saved", 0.25),
-        "min_market_cap": st.session_state.get("relval_min_market_cap_saved", 0.0),
-    }
-
-    overlay = portfolio_screen_overlay(universe, holdings, overrides)
-    screen_columns = [c for c in overlay.columns if c not in ("Symbol", "Screens Passed")]
-    overlay = overlay.sort_values("Screens Passed", ascending=False)
-
-    st.caption(f"How many of the {len(screen_columns)} screens each holding currently passes, using the Screens page's current settings.")
-    st.dataframe(
-        overlay[["Symbol", "Screens Passed"]],
-        use_container_width=True,
-        hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
+        key="portfolio_table",
         column_config={
-            "Screens Passed": st.column_config.ProgressColumn(min_value=0, max_value=len(screen_columns), format="%d"),
+            "Invested": st.column_config.NumberColumn(format="₹ %,.2f"),
+            "CMP": st.column_config.NumberColumn(format="₹ %,.2f"),
+            "Current Value": st.column_config.NumberColumn(format="₹ %,.2f"),
+            "Gain/Loss": st.column_config.NumberColumn(format="₹ %,.2f"),
+            "Gain (%)": st.column_config.NumberColumn(format="%.2f%%"),
+            "Weight (%)": st.column_config.NumberColumn(format="%.2f%%"),
+            "PE": st.column_config.NumberColumn(format="%.2f"),
         },
     )
+    if event.selection.rows:
+        st.session_state["jump_to_symbol"] = filtered.iloc[event.selection.rows[0]]["Symbol"]
+        st.switch_page("pages/data_explorer.py")
 
-    with st.expander("Screen pass/fail by holding"):
+    section("Allocation")
+    allocation = holdings.sort_values("Current Value", ascending=False).set_index("Symbol")["Current Value"]
+    render_bar_chart(allocation)
+
+with quality_tab:
+    st.subheader("Fundamentals")
+    if universe is None:
+        st.info("Open the Screens page once to build the fundamentals cache.")
+    else:
+        fundamentals = portfolio_fundamentals(holdings, universe)
+        nalanda = fundamentals[fundamentals["Metric"] == "Nalanda's F (ROCE ex-cash)"].iloc[0]
+        f1, f2 = st.columns(2)
+        f1.metric("Median Nalanda's F", f"{nalanda['Median']:.2f}%" if pd.notna(nalanda["Median"]) else "—")
+        f2.metric("Weighted Nalanda's F", f"{nalanda['Weighted Avg']:.2f}%" if pd.notna(nalanda["Weighted Avg"]) else "—")
         st.dataframe(
-            style_tri_state(overlay[["Symbol", *screen_columns]], screen_columns),
+            fundamentals.style.format({"Median": "{:.2f}", "Weighted Avg": "{:.2f}"}, na_rep="—"),
             use_container_width=True,
             hide_index=True,
-            column_config=tri_state_column_config(screen_columns),
         )
+        st.caption(
+            "Latest completed FY. Weighted by Current Value. Holdings missing a value are excluded per metric."
+        )
+
+    section("Trends")
+    if universe is None:
+        st.info("Open the Screens page once to build the fundamentals cache.")
+    else:
+        trend_options = {
+            "ROCE": "ROCE",
+            "Nalanda's F (ROCE ex-cash)": "ROCEExCash",
+            "Operating Margin": "OPM",
+            "Net Margin": "NPM",
+            "ROE": "ROE",
+        }
+        trend_label = st.selectbox("Metric", list(trend_options.keys()), key="portfolio_trend_metric")
+        trend_series = portfolio_metric_trend(holdings, universe, trend_options[trend_label])
+        trend_frame = pd.DataFrame({trend_label: trend_series.iloc[::-1]})
+        render_trend_chart(trend_frame, x_field="Year", x_type="N")
+        st.caption(
+            "Current Value-weighted average across holdings, oldest (Y10) to latest completed FY (Y1). "
+            "Holdings missing a value for a given year are excluded and weights renormalized — same convention "
+            "as the Fundamentals table above, just shown across all 10 years instead of just the latest."
+        )
+
+    section("Screens")
+    if universe is None:
+        st.info("Open the Screens page once to build the fundamentals cache.")
+    else:
+        # Reads the same plain "_saved" shadow keys pages/screens.py's widgets copy
+        # themselves into on every run — see overrides.resolve_overrides.
+        overrides = resolve_overrides(st.session_state)
+
+        overlay = portfolio_screen_overlay(universe, holdings, overrides)
+        screen_columns = [c for c in overlay.columns if c not in ("Symbol", "Screens Passed")]
+        overlay = overlay.sort_values("Screens Passed", ascending=False)
+
+        st.caption(f"How many of the {len(screen_columns)} screens each holding currently passes, using the Screens page's current settings.")
+        st.dataframe(
+            overlay[["Symbol", "Screens Passed"]],
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "Screens Passed": st.column_config.ProgressColumn(min_value=0, max_value=len(screen_columns), format="%d"),
+            },
+        )
+
+        with st.expander("Screen pass/fail by holding"):
+            st.dataframe(
+                style_tri_state(overlay[["Symbol", *screen_columns]], screen_columns),
+                use_container_width=True,
+                hide_index=True,
+                column_config=tri_state_column_config(screen_columns),
+            )
+
+with diversification_tab:
+    st.subheader("Industry exposure")
+    exposure = portfolio_industry_exposure(holdings)
+    top = exposure.iloc[0]
+    e1, e2 = st.columns(2)
+    e1.metric("Industries", f"{len(exposure)}")
+    e2.metric("Largest industry", f"{top['Industry']} ({top['Weight (%)']:.1f}%)" if pd.notna(top["Weight (%)"]) else "—")
+    render_bar_chart(exposure.set_index("Industry")["Weight (%)"])
+    exposure_styler = exposure.style.format(
+        {"Current Value": "{:,.2f}", "Weight (%)": "{:.2f}", "Gain (%)": "{:.2f}"}, na_rep="—"
+    )
+    st.dataframe(
+        style_diverging(exposure_styler, ["Gain (%)"]),
+        use_container_width=True,
+        hide_index=True,
+    )
+
+    section("Market share")
+    if universe is None:
+        st.info("Open the Screens page once to build the fundamentals cache.")
+    else:
+        # Reads the same "_saved" shadow keys the Market Share tab's own widgets
+        # copy themselves into — same cross-page-sync pattern as the Screens
+        # section above, so these counts always match whatever the Screens page
+        # currently has configured.
+        ms_growing_threshold = st.session_state.get("market_share_growing_threshold_saved", 1.0)
+        ms_declining_threshold = st.session_state.get("market_share_declining_threshold_saved", -1.0)
+
+        holding_share = portfolio_market_share(holdings, universe)
+        growing_count = (holding_share["Share Δ (pp)"] > ms_growing_threshold).sum()
+        declining_count = (holding_share["Share Δ (pp)"] < ms_declining_threshold).sum()
+
+        s1, s2 = st.columns(2)
+        s1.metric("Holdings gaining share", f"{growing_count}")
+        s2.metric("Holdings losing share", f"{declining_count}")
+        st.caption(
+            f"Gaining = Share Δ above {ms_growing_threshold:+.2f}pp, losing = below {ms_declining_threshold:+.2f}pp "
+            "(the Market Share tab's current thresholds), within each holding's own Basic Industry."
+        )
+
+        chart_series = holding_share.dropna(subset=["Share Δ (pp)"]).set_index("Symbol")["Share Δ (pp)"]
+        render_bar_chart(chart_series, diverging=True)
+
+        share_styler = holding_share.style.format(
+            {"Current Share (%)": "{:.2f}", "Share Δ (pp)": "{:.2f}"}, na_rep="—"
+        )
+        st.dataframe(
+            style_diverging(share_styler, ["Share Δ (pp)"]),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+with optimization_tab:
+    st.subheader("Efficient Frontier")
+    if "Portfolio price history" not in sheets:
+        st.info(
+            "Add an optional `Portfolio price history` sheet to `Raw data.xlsx` (Date + one column of "
+            "weekly closing prices per symbol) to see this."
+        )
+    else:
+        lookback_years = st.slider("Lookback (years)", 1, 10, 5, key="frontier_lookback_years")
+        returns, excluded = portfolio_price_returns(sheets, holdings["Symbol"].tolist(), lookback_years)
+
+        st.caption(
+            f"{len(returns.columns)} of {len(holdings)} holdings have enough weekly price history over the last "
+            f"{lookback_years} year(s) to be included below."
+        )
+        if excluded:
+            st.caption(f"Excluded for missing/insufficient price history: {', '.join(excluded)}.")
+
+        if returns.shape[1] < 2:
+            st.caption("Not enough holdings with usable price history to plot a frontier.")
+        else:
+            # Constraints shared by the frontier curve and every Suggested-weights method below —
+            # prevents the concentrated single-name bets plain long-only mean-variance optimization
+            # otherwise produces (confirmed live: 17%+ in one holding at the unconstrained default).
+            c1, c2, c3 = st.columns(3)
+            max_weight_pct = c1.slider("Max weight per holding (%)", 1, 100, 5, key="frontier_max_weight")
+            max_sector_weight_pct = c2.slider("Max weight per Industry (%)", 5, 100, 25, key="frontier_max_sector_weight")
+            recommended_shrinkage = optimal_shrinkage_intensity(returns) * 100
+            shrinkage_pct = c3.slider(
+                "Covariance shrinkage (%)", 0, 100, round(recommended_shrinkage), key="frontier_shrinkage"
+            )
+            st.caption(
+                f"Recommended shrinkage (auto, Ledoit-Wolf-style): {recommended_shrinkage:.0f}%. Shrinkage stabilizes "
+                "the covariance estimate — important at shorter lookbacks, where there are fewer weekly observations "
+                "than holdings."
+            )
+            max_weight, max_sector_weight, shrinkage = max_weight_pct / 100, max_sector_weight_pct / 100, shrinkage_pct / 100
+
+            sector_by_symbol = (
+                holdings.drop_duplicates(subset="Symbol", keep="first")
+                .set_index("Symbol")["Industry"]
+                .reindex(returns.columns)
+            )
+
+            frontier = efficient_frontier_from_returns(
+                returns, max_weight=max_weight, sector_by_symbol=sector_by_symbol, max_sector_weight=max_sector_weight,
+                shrinkage=shrinkage,
+            )
+            point = portfolio_frontier_point(returns, holdings, shrinkage=shrinkage)
+
+            st.caption(
+                f"{point['weight_covered_pct']:.0f}% of portfolio value is covered by the included holdings above."
+            )
+
+            if frontier.empty:
+                st.caption(
+                    "Could not build a frontier under these constraints — try loosening the weight/Industry caps."
+                )
+            else:
+                holdings_points = pd.DataFrame({
+                    "Symbol": returns.columns,
+                    "Return (%)": returns.mean().to_numpy() * 52 * 100,
+                    "Volatility (%)": returns.std().to_numpy() * (52 ** 0.5) * 100,
+                })
+                render_frontier_chart(frontier, holdings_points, point)
+                st.caption(
+                    "Built from weekly price history, annualized assuming 52 periods/year. A historical estimate of "
+                    "past return/risk, not a forecast — long-only weights (no short-selling)."
+                )
+
+                st.markdown("**Suggested weights**")
+                asset_columns = list(returns.columns)
+                method = st.radio(
+                    "Optimization method",
+                    ["Mean-Variance Frontier", "Minimum Variance", "Risk Parity"],
+                    horizontal=True,
+                    key="frontier_method",
+                )
+
+                chosen_weights = None
+                if method == "Mean-Variance Frontier":
+                    min_return, max_return = float(frontier["Return (%)"].min()), float(frontier["Return (%)"].max())
+                    if min_return >= max_return:
+                        nearest = frontier.iloc[0]
+                        st.caption("Only one return level is achievable at this lookback — showing its weights below.")
+                    else:
+                        default_target = (
+                            point["return_pct"] if pd.notna(point["return_pct"]) else (min_return + max_return) / 2
+                        )
+                        default_target = min(max(default_target, min_return), max_return)
+                        target_return = st.slider(
+                            "Target annual return (%) — pick a point on the frontier to see its weights",
+                            min_return, max_return, default_target, key="frontier_target_return",
+                        )
+                        nearest = frontier.iloc[(frontier["Return (%)"] - target_return).abs().to_numpy().argmin()]
+                    chosen_weights = nearest
+                    achieved_return, achieved_vol = nearest["Return (%)"], nearest["Volatility (%)"]
+                else:
+                    preset_fn = minimum_variance_weights if method == "Minimum Variance" else risk_parity_weights
+                    chosen_weights = preset_fn(
+                        returns, max_weight=max_weight, sector_by_symbol=sector_by_symbol,
+                        max_sector_weight=max_sector_weight, shrinkage=shrinkage,
+                    )
+                    if chosen_weights.isna().any():
+                        st.caption(
+                            "Could not find a feasible portfolio under these constraints — try loosening the "
+                            "weight/Industry caps."
+                        )
+                        chosen_weights = None
+                    else:
+                        mu, sigma = annualized_mean_covariance(returns, shrinkage=shrinkage)
+                        w = chosen_weights.to_numpy()
+                        achieved_return, achieved_vol = float(w @ mu) * 100, float((w @ sigma @ w) ** 0.5) * 100
+
+                if chosen_weights is not None:
+                    current_weights = portfolio_current_weights(returns, holdings)
+                    weights_table = pd.DataFrame({
+                        "Symbol": asset_columns,
+                        "Suggested Weight (%)": [chosen_weights[s] * 100 for s in asset_columns],
+                        "Current Weight (%)": [current_weights[s] * 100 for s in asset_columns],
+                    })
+                    weights_table["Difference (pp)"] = (
+                        weights_table["Suggested Weight (%)"] - weights_table["Current Weight (%)"]
+                    )
+                    weights_table = weights_table.sort_values("Suggested Weight (%)", ascending=False)
+
+                    st.caption(
+                        f"At {achieved_return:.2f}% return / {achieved_vol:.2f}% volatility — the {method} mix "
+                        "under the caps above, next to what you actually hold."
+                    )
+                    weights_styler = weights_table.style.format(
+                        {"Suggested Weight (%)": "{:.2f}", "Current Weight (%)": "{:.2f}", "Difference (pp)": "{:+.2f}"}
+                    )
+                    st.dataframe(
+                        style_diverging(weights_styler, ["Difference (pp)"]),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
+                    st.caption(
+                        "Positive Difference = the chosen method suggests holding more of this than you currently "
+                        "do, negative = less — based on the same historical price window as the chart above, not a "
+                        "recommendation to trade."
+                    )

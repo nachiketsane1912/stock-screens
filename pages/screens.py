@@ -1,5 +1,5 @@
 import os
-from datetime import datetime
+from datetime import date, datetime
 
 import pandas as pd
 import streamlit as st
@@ -39,6 +39,16 @@ from data_loader import (
     vijay_malik_passes,
     vijay_malik_pro_passes,
 )
+from history import (
+    STALE_AFTER_DAYS,
+    build_screen_snapshot,
+    list_snapshots,
+    save_screen_snapshot,
+    snapshot_exists,
+    snapshot_pass_counts,
+    snapshot_problem,
+)
+from overrides import resolve_overrides
 from tables import STATUS_GOOD, STATUS_MUTED, style_diverging, style_tri_state, tri_state_column_config
 
 st.title("Screens")
@@ -71,6 +81,65 @@ if os.path.exists(UNIVERSE_CACHE_FILE):
 # fundamentals above, so this is a fresh, uncached merge on every run rather
 # than part of the Refresh-button cache — see merge_market_data()'s docstring.
 universe = merge_market_data(universe, sheets)
+
+
+def save_snapshot(universe: pd.DataFrame) -> None:
+    """Build and write today's screen snapshot, using the thresholds the tabs
+    below are currently showing (their `_saved` shadow keys, set on the
+    previous run — the button click is always a later run than the one that
+    drew the tabs)."""
+    problem = snapshot_problem(universe)
+    if problem:
+        st.error(f"Snapshot not saved. {problem}")
+        return
+    with st.spinner("Saving screen snapshot…"):
+        frame, meta = build_screen_snapshot(universe, resolve_overrides(st.session_state, include_underestimated=True))
+        csv_path, _ = save_screen_snapshot(frame, meta)
+    st.success(f"Saved `{os.path.basename(csv_path)}` — {len(frame)} companies, every screen's verdict.")
+    with st.expander("Companies passing each screen in this snapshot"):
+        st.dataframe(snapshot_pass_counts(frame), use_container_width=True, hide_index=True)
+
+
+def render_snapshot_controls(universe: pd.DataFrame) -> None:
+    """Screen history (Track Record page): a manual, once-a-month save of
+    every screen's verdicts. Never automatic."""
+    today = date.today()
+    clicked = st.button(
+        "Save monthly snapshot",
+        help="Saves every screen's verdict for every company, with today's Market Caps, to screen_history/. "
+        "Best done once a month, right after re-pasting the Market sheet.",
+    )
+    if clicked:
+        if snapshot_exists(today):
+            st.session_state["snapshot_confirm_overwrite"] = True
+        else:
+            save_snapshot(universe)
+    if st.session_state.get("snapshot_confirm_overwrite"):
+        confirm = st.empty()
+        with confirm.container():
+            st.warning(f"A snapshot for today ({today:%d %b %Y}) already exists. Overwrite it?")
+            yes_col, no_col, _ = st.columns([1, 1, 6])
+            overwrite = yes_col.button("Overwrite", key="snapshot_overwrite_yes")
+            cancel = no_col.button("Cancel", key="snapshot_overwrite_no")
+        if overwrite:
+            st.session_state.pop("snapshot_confirm_overwrite", None)
+            confirm.empty()
+            save_snapshot(universe)
+        elif cancel:
+            st.session_state.pop("snapshot_confirm_overwrite", None)
+            st.rerun()
+
+    snapshots = list_snapshots()
+    if snapshots:
+        latest = snapshots[-1]
+        st.caption(
+            f"Latest screen snapshot: {latest:%d %b %Y} ({(today - latest).days} days ago) · {len(snapshots)} saved"
+        )
+    if not snapshots or (today - snapshots[-1]).days > STALE_AFTER_DAYS:
+        st.info("No screen snapshot this month. Save one so the Track Record page has data.")
+
+
+render_snapshot_controls(universe)
 
 
 def search_and_filter(df: pd.DataFrame, passes_col: str, key: str) -> pd.DataFrame:
@@ -1125,52 +1194,10 @@ def render_insights_tab(universe: pd.DataFrame, sheets: dict) -> None:
     st.caption("Chart-first views across the whole universe, built on top of the screens above and your current threshold settings.")
 
     # Reads the same plain "_saved" shadow keys every other screen's widgets
-    # copy themselves into on every run — same cross-page-sync pattern
-    # pages/data_explorer.py and pages/portfolio.py already use; read here
-    # from within screens.py itself since this tab's body still executes
-    # after every other tab's widgets have already run this script pass.
-    overrides = {
-        key: {
-            "use_industry": st.session_state.get(f"{key}_use_industry_saved", True),
-            "manual": st.session_state.get(f"{key}_manual_saved", int(config["default"])),
-        }
-        for key, config in MOAT_METRIC_CONFIG.items()
-    }
-    overrides["ccp"] = {
-        "roce": st.session_state.get("ccp_roce_threshold_saved", 15),
-        "growth": st.session_state.get("ccp_growth_threshold_saved", 10),
-        "years": st.session_state.get("ccp_years_saved", 10),
-    }
-    overrides["vijay_malik"] = {
-        check["key"]: st.session_state.get(f"vm_{check['key']}_saved", check["default"])
-        for check in VIJAY_MALIK_CHECKS
-    }
-    overrides["vijay_malik_pro"] = {}
-    for check in VIJAY_MALIK_PRO_CHECKS:
-        vmp_key = check["key"]
-        if check["type"] == "range":
-            overrides["vijay_malik_pro"][f"{vmp_key}_min"] = st.session_state.get(
-                f"vmpro_{vmp_key}_min_saved", check["default_min"]
-            )
-            overrides["vijay_malik_pro"][f"{vmp_key}_max"] = st.session_state.get(
-                f"vmpro_{vmp_key}_max_saved", check["default_max"]
-            )
-        else:
-            overrides["vijay_malik_pro"][vmp_key] = st.session_state.get(f"vmpro_{vmp_key}_saved", check["default"])
-    overrides["net_net"] = {"min_mcap": st.session_state.get("net_net_min_mcap_saved", 0.0)}
-    overrides["vantage"] = {
-        "decay": st.session_state.get("vantage_decay_saved", 0.85),
-        "rate": st.session_state.get("vantage_rate_saved", 0.10),
-        "min_threshold": st.session_state.get("vantage_min_threshold_saved", 0.0),
-        "max_threshold": st.session_state.get("vantage_max_threshold_saved", 1.0),
-    }
-    overrides["magic_formula"] = {
-        "min_market_cap": st.session_state.get("magic_formula_min_market_cap_saved", 5000.0),
-    }
-    overrides["relative_valuation"] = {
-        "percentile": st.session_state.get("relval_percentile_saved", 0.25),
-        "min_market_cap": st.session_state.get("relval_min_market_cap_saved", 0.0),
-    }
+    # copy themselves into on every run — see overrides.resolve_overrides.
+    # Read here from within screens.py itself since this tab's body still
+    # executes after every other tab's widgets have already run this pass.
+    overrides = resolve_overrides(st.session_state)
 
     st.subheader("Quality vs Valuation")
     st.caption(
