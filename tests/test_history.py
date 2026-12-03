@@ -78,7 +78,7 @@ def _data_explorer_inline_overrides(session_state) -> dict:
         "min_threshold": vantage_min_threshold,
         "max_threshold": vantage_max_threshold,
     }
-    overrides["magic_formula"] = {"min_market_cap": session_state.get("magic_formula_min_market_cap_saved", 5000.0)}
+    overrides["magic_formula"] = {"min_market_cap": session_state.get("magic_formula_min_market_cap_saved", 2000.0)}
     overrides["relative_valuation"] = {
         "percentile": session_state.get("relval_percentile_saved", 0.25),
         "min_market_cap": session_state.get("relval_min_market_cap_saved", 0.0),
@@ -128,7 +128,7 @@ def _portfolio_inline_overrides(session_state) -> dict:
         "min_threshold": session_state.get("vantage_min_threshold_saved", 0.0),
         "max_threshold": session_state.get("vantage_max_threshold_saved", 1.0),
     }
-    overrides["magic_formula"] = {"min_market_cap": session_state.get("magic_formula_min_market_cap_saved", 5000.0)}
+    overrides["magic_formula"] = {"min_market_cap": session_state.get("magic_formula_min_market_cap_saved", 2000.0)}
     overrides["relative_valuation"] = {
         "percentile": session_state.get("relval_percentile_saved", 0.25),
         "min_market_cap": session_state.get("relval_min_market_cap_saved", 0.0),
@@ -168,14 +168,20 @@ def _customized_session() -> dict:
     return state
 
 
+def _without_funnel(overrides: dict) -> dict:
+    """The Nalanda Funnel section is newer than the inline dicts below; every
+    other section must still match them exactly."""
+    return {k: v for k, v in overrides.items() if k != "nalanda_funnel"}
+
+
 @pytest.mark.parametrize("session", [{}, _customized_session()], ids=["defaults", "customized"])
 def test_resolve_overrides_matches_data_explorer_inline_dict(session):
-    assert resolve_overrides(session) == _data_explorer_inline_overrides(session)
+    assert _without_funnel(resolve_overrides(session)) == _data_explorer_inline_overrides(session)
 
 
 @pytest.mark.parametrize("session", [{}, _customized_session()], ids=["defaults", "customized"])
 def test_resolve_overrides_matches_portfolio_inline_dict(session):
-    assert resolve_overrides(session) == _portfolio_inline_overrides(session)
+    assert _without_funnel(resolve_overrides(session)) == _portfolio_inline_overrides(session)
 
 
 def test_resolve_overrides_include_underestimated_adds_that_section_only():
@@ -319,8 +325,8 @@ def test_list_without_floor_or_with_floor_off_uses_500_cr():
     net_net = {"floor": "net_net"}
     assert list_market_cap_floor(net_net, {"overrides": {"net_net": {"min_mcap": 0.0}}}) == DEFAULT_BENCHMARK_FLOOR
     assert list_market_cap_floor(net_net, {"overrides": {"net_net": {"min_mcap": 800.0}}}) == 800.0
-    # Missing from the saved overrides -> that screen's own default (Magic Formula: 5,000 Cr).
-    assert list_market_cap_floor({"floor": "magic_formula"}, {"overrides": {}}) == 5000.0
+    # Missing from the saved overrides -> that screen's own default (Magic Formula: 2,000 Cr).
+    assert list_market_cap_floor({"floor": "magic_formula"}, {"overrides": {}}) == 2000.0
 
 
 def test_horizon_matching_within_ten_days_else_blank():
@@ -394,3 +400,76 @@ def test_summary_averages_snapshots_and_pools_hits():
     assert row["Average Return (%)"] == pytest.approx(0.0)
     assert row["Hit Rate (%)"] == pytest.approx(25.0)  # 1 positive of 4 measured picks
     assert row["Avg Picks"] == pytest.approx(2.0)
+
+
+# --- Nalanda Funnel columns -----------------------------------------------------------
+
+def test_snapshot_has_nalanda_funnel_columns_and_records_the_funnel_settings():
+    universe = _small_universe()
+    overrides = resolve_overrides({
+        "nalanda_funnel_roce_filter_saved": "NalandaFMedian", "nalanda_funnel_NalandaFMedian_manual_saved": 25,
+    })
+    frame, meta = build_screen_snapshot(
+        universe, overrides, snapshot_date=date(2026, 11, 21), raw_modified="x", git_commit="abc"
+    )
+    assert "Nalanda Risk Gates" in frame.columns and "Nalanda Final" in frame.columns
+    assert meta["overrides"]["nalanda_funnel"]["roce_filter"] == "NalandaFMedian"
+    assert meta["overrides"]["nalanda_funnel"]["roce_threshold"] == 25
+    # The fixture's D/E of 40% fails D1, so both verdicts are a definite False.
+    assert (frame["Nalanda Final"] == False).all()  # noqa: E712
+
+
+def test_snapshot_saved_before_the_funnel_still_loads(tmp_path):
+    universe = _small_universe()
+    frame, meta = build_screen_snapshot(
+        universe, resolve_overrides({}), snapshot_date=date(2026, 11, 20), raw_modified="x", git_commit="abc"
+    )
+    old = frame.drop(columns=["Nalanda Risk Gates", "Nalanda Final"])
+    del meta["overrides"]["nalanda_funnel"]
+    save_screen_snapshot(old, meta, str(tmp_path))
+
+    loaded, _ = load_snapshot(date(2026, 11, 20), str(tmp_path))
+    assert loaded["Nalanda Final"].isna().all() and loaded["Nalanda Risk Gates"].isna().all()
+    nalanda_final = next(d for d in build_list_definitions() if d["name"] == "Nalanda Final")
+    assert not list_mask(loaded, nalanda_final).any()  # no verdict -> no picks, no error
+
+
+def test_track_record_can_measure_the_nalanda_final_list():
+    nalanda_final = next(d for d in build_list_definitions() if d["name"] == "Nalanda Final")
+    start = pd.DataFrame({
+        "Symbol": ["PICK", "OTHER"], "Market Cap (Cr)": [1000.0, 1000.0], "CMP": [1.0, 1.0],
+        "Basic Industry": ["BI", "BI"], "Nalanda Final": pd.Series([True, False], dtype=object),
+    })
+    end = start.assign(**{"Market Cap (Cr)": [1200.0, 1000.0]})
+    stats, picks = measure_list(start, end, nalanda_final, {})
+    assert stats["Picks"] == 1 and list(picks["Symbol"]) == ["PICK"]
+    assert stats["Average Return (%)"] == pytest.approx(20.0)
+    assert stats["Benchmark Floor (Cr)"] == DEFAULT_BENCHMARK_FLOOR
+
+
+# --- Magic Formula definition version (SPEC - Magic Formula inputs.md) ----------------
+
+def test_new_snapshots_record_the_magic_formula_version():
+    from data_loader import MAGIC_FORMULA_VERSION
+
+    _, meta = build_screen_snapshot(
+        _small_universe(), resolve_overrides({}), snapshot_date=date(2026, 11, 23), raw_modified="x", git_commit="abc"
+    )
+    assert meta["magic_formula_version"] == MAGIC_FORMULA_VERSION == 3
+
+
+def test_magic_formula_version_note_only_when_start_is_older_than_end():
+    from history import magic_formula_version, magic_formula_version_note
+
+    old, v2, v3 = {"snapshot_date": "2026-10-20"}, {"magic_formula_version": 2}, {"magic_formula_version": 3}
+    assert magic_formula_version(old) == 1
+    assert magic_formula_version(None) == 3  # live end point
+    assert magic_formula_version_note(old, v2) == (
+        "Magic Formula definition changed on 23 Nov 2026; earlier picks used the old definition."
+    )
+    # The latest change between the two versions is the one named.
+    note = "Magic Formula definition changed on 03 Dec 2026; earlier picks used the old definition."
+    assert magic_formula_version_note(v2, v3) == note
+    assert magic_formula_version_note(old, None) == note
+    assert magic_formula_version_note(v2, v2) is None
+    assert magic_formula_version_note(old, old) is None

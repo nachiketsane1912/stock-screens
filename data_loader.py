@@ -25,6 +25,34 @@ INTERIM_PERIOD_RE = re.compile(r"H[12]$")
 # count. 1 crore = 1e7, so this converts crores to rupees for EPS.
 CRORE = 10_000_000
 
+# Return ratios (ROCE, ROCEExCash, MagicROC, MagicROCExCash, ROE) are bounded
+# to [FLOOR, CAP] %. A zero/negative capital base gives CAP when profit is
+# positive (the business runs on other people's money) and FLOOR when it isn't
+# (a negative / negative ratio would otherwise read as a positive return). See
+# _bounded_return_ratio and "SPEC 1 - Return ratios when capital is tiny or
+# negative.md".
+RETURN_RATIO_CAP = 200.0     # %: highest value any return ratio is reported as
+RETURN_RATIO_FLOOR = -100.0  # %: lowest value
+
+# The Sector value (and Macro-economic Sector value) for lenders and insurers.
+FINANCIAL_SECTOR = "Financial Services"
+# Sectors the Magic Formula never ranks (Greenblatt excludes financials and utilities).
+MAGIC_FORMULA_EXCLUDED_SECTORS = (FINANCIAL_SECTOR, "Power", "Utilities")
+# Treat Invest as excess cash in the Magic Formula EV too (off: the workbook
+# doesn't separate liquid from strategic investments).
+MAGIC_FORMULA_SUBTRACT_INVEST = False
+# Default Market Cap floor (₹ Cr) for the Magic Formula ranking.
+MAGIC_FORMULA_DEFAULT_MIN_MARKET_CAP = 2000.0
+
+# Ratio row -> (profit row, capital-base row, base label, ratio label), for the
+# three ratios Data Explorer explains year by year. MagicROC/MagicROCExCash are
+# bounded the same way but their base isn't kept as its own row.
+RETURN_RATIO_EXPLAINED = {
+    "ROE": ("Net", "NetWorth", "net worth", "ROE"),
+    "ROCE": ("PBIT", "CapitalEmployed", "capital employed", "ROCE"),
+    "ROCEExCash": ("PBIT", "CapitalEmployedExCash", "capital employed ex-cash", "ROCE ex-cash"),
+}
+
 # The screens on the Screens page (Moats tab and Nalanda's F tab): each entry is
 # one screen. "row" is the underlying IS row the screen reads (several screens
 # can share a row, e.g. ROCE's Median and 10Y variants); "direction" controls
@@ -187,6 +215,8 @@ def add_derived_metrics(table: pd.DataFrame, shares_by_year: dict[str, float]) -
 
     OP = Rev - Exp
     PBIT = OP + OI - Dep   (Int is treated as a financing cost, added back for PBIT)
+    OpEBIT = OP - Dep      (operating EBIT: PBIT without other income, which can
+                            carry one-off gains; used by the Magic Formula)
     PBT = PBIT - Int
     EPS = Net (in crores, converted to rupees) / NOS for that period's fiscal year
     """
@@ -214,6 +244,7 @@ def add_derived_metrics(table: pd.DataFrame, shares_by_year: dict[str, float]) -
     table.loc["OP"] = op
     table.loc["OPM"] = opm
     table.loc["PBIT"] = pbit
+    table.loc["OpEBIT"] = op - dep
     table.loc["PBT"] = pbt
     table.loc["NPM"] = npm
     table.loc["EPS"] = eps
@@ -234,7 +265,7 @@ def add_ttm_column(is_table: pd.DataFrame, quarterly_table: pd.DataFrame) -> pd.
         return is_table
 
     last4 = quarterly_table.iloc[:, :4]
-    flow_metrics = ("Rev", "Exp", "OI", "Int", "Dep", "Net", "OP", "PBIT", "PBT")
+    flow_metrics = ("Rev", "Exp", "OI", "Int", "Dep", "Net", "OP", "PBIT", "OpEBIT", "PBT")
 
     ttm = {
         metric: pd.to_numeric(last4.loc[metric], errors="coerce").sum(min_count=4)
@@ -258,6 +289,33 @@ def add_ttm_column(is_table: pd.DataFrame, quarterly_table: pd.DataFrame) -> pd.
     return is_table
 
 
+QUARTER_CORE_ROWS = ("Rev", "Exp", "OI", "Dep", "Net")
+
+
+def _quarter_is_empty(quarterly_table: pd.DataFrame, column) -> bool:
+    """A quarter with no results: every core P&L line blank or zero (the
+    workbook zero-fills some unfiled quarters rather than leaving them blank)."""
+    values = [_numeric_row(quarterly_table, row).get(column, np.nan) for row in QUARTER_CORE_ROWS]
+    return all(pd.isna(v) or v == 0 for v in values)
+
+
+def op_ebit_ttm(quarterly_table: pd.DataFrame) -> float:
+    """Operating EBIT (OP - Dep) summed over the 4 most recent quarters with
+    results. A leading empty quarter (results not filed yet) is skipped; the 4
+    quarters after it must all have results, else NaN (the caller then falls
+    back to the latest annual figure)."""
+    if quarterly_table.empty:
+        return float("nan")
+    columns = list(quarterly_table.columns)
+    if columns and _quarter_is_empty(quarterly_table, columns[0]):
+        columns = columns[1:]
+    window = columns[:4]
+    if len(window) < 4 or any(_quarter_is_empty(quarterly_table, c) for c in window):
+        return float("nan")
+    values = _numeric_row(quarterly_table, "OpEBIT").reindex(window)
+    return float(values.sum(min_count=4))
+
+
 def _safe_divide(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
     """Elementwise numerator/denominator, NaN where the denominator is NaN or 0.
 
@@ -266,6 +324,122 @@ def _safe_divide(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
     """
     result = numerator / denominator
     return result.mask(denominator.isna() | (denominator == 0))
+
+
+def _bounded_return_ratio(profit: pd.Series, base: pd.Series) -> tuple[pd.Series, pd.Series]:
+    """A return ratio (profit / capital base, %) bounded to
+    [RETURN_RATIO_FLOOR, RETURN_RATIO_CAP]. Returns (bounded, raw).
+
+    base > 0           -> profit / base * 100, clipped to the bounds
+    base <= 0, profit > 0  -> CAP   (negative capital, profitable)
+    base <= 0, profit <= 0 -> FLOOR (negative capital, loss-making)
+    either missing     -> NaN
+    both exactly 0     -> NaN (an empty, zero-filled year, not a real result)
+
+    `raw` is the unclipped profit / base * 100, NaN wherever base <= 0 (there
+    is no meaningful raw figure there). Capping rather than NaN-ing keeps a
+    strong negative-capital company passing "every year above X" checks,
+    instead of turning it into "not enough history".
+    """
+    profit = pd.to_numeric(profit, errors="coerce")
+    base = pd.to_numeric(base, errors="coerce")
+    # A year where both are exactly 0 is an empty year (the workbook zero-fills
+    # years before a company's data starts), not a loss on zero capital.
+    empty_year = (profit == 0) & (base == 0)
+    known = profit.notna() & base.notna() & ~empty_year
+    non_positive_base = known & (base <= 0)
+
+    raw = (profit / base.where(base > 0)) * 100
+    raw = raw.mask(empty_year)
+    bounded = raw.clip(lower=RETURN_RATIO_FLOOR, upper=RETURN_RATIO_CAP)
+    bounded = bounded.mask(non_positive_base & (profit > 0), RETURN_RATIO_CAP)
+    bounded = bounded.mask(non_positive_base & (profit <= 0), RETURN_RATIO_FLOOR)
+    return bounded.astype("float64"), raw.astype("float64")
+
+
+def return_ratio_flags(is_table: pd.DataFrame, ratio: str) -> pd.Series:
+    """Per-column flag for a bounded return ratio on an IS table: "" (none),
+    "capped", "negative capital, profitable" or "negative capital, loss-making".
+    Derived from the ratio's profit/base rows (RETURN_RATIO_EXPLAINED) and its
+    `{ratio}Raw` row, so nothing extra needs storing.
+    """
+    profit_row, base_row, _, _ = RETURN_RATIO_EXPLAINED[ratio]
+    profit = _numeric_row(is_table, profit_row)
+    base = _numeric_row(is_table, base_row)
+    raw = _numeric_row(is_table, f"{ratio}Raw")
+    flags = pd.Series("", index=is_table.columns, dtype="object")
+    known = profit.notna() & base.notna() & ~((profit == 0) & (base == 0))
+    flags[known & (base <= 0) & (profit > 0)] = "negative capital, profitable"
+    flags[known & (base <= 0) & (profit <= 0)] = "negative capital, loss-making"
+    flags[(base > 0) & ((raw > RETURN_RATIO_CAP) | (raw < RETURN_RATIO_FLOOR))] = "capped"
+    return flags
+
+
+def _fy_label(period) -> str:
+    period = str(period)
+    return period if period == "TTM" else f"FY{period}"
+
+
+def return_ratio_notes(is_table: pd.DataFrame, ratios: list[str] | None = None) -> list[str]:
+    """One plain-language sentence per bounded cell of `ratios` (default: every
+    RETURN_RATIO_EXPLAINED ratio), newest year first, for Data Explorer's
+    caption under the Returns table.
+    """
+    notes = []
+    for ratio in ratios or list(RETURN_RATIO_EXPLAINED):
+        if ratio not in is_table.index:
+            continue
+        profit_row, base_row, base_label, ratio_label = RETURN_RATIO_EXPLAINED[ratio]
+        flags = return_ratio_flags(is_table, ratio)
+        base = _numeric_row(is_table, base_row)
+        raw = _numeric_row(is_table, f"{ratio}Raw")
+        profit_name = "net profit" if profit_row == "Net" else profit_row
+        for col, flag in flags.items():
+            if not flag:
+                continue
+            fy = _fy_label(col)
+            if flag == "capped":
+                bound = RETURN_RATIO_CAP if raw[col] > RETURN_RATIO_CAP else RETURN_RATIO_FLOOR
+                notes.append(f"{fy}: raw {ratio_label} {raw[col]:,.0f}%, shown as {bound:,.0f}%.")
+                continue
+            state = "negative" if base[col] < 0 else "zero"
+            if flag == "negative capital, profitable":
+                notes.append(
+                    f"{fy}: {base_label} was {state} ({base[col]:,.0f} Cr) while {profit_name} was positive, "
+                    f"so {ratio_label} is shown as {RETURN_RATIO_CAP:,.0f}% (the cap)."
+                )
+            else:
+                notes.append(
+                    f"{fy}: {base_label} was {state} ({base[col]:,.0f} Cr) and {profit_name} was not positive, "
+                    f"so {ratio_label} is shown as {RETURN_RATIO_FLOOR:,.0f}% (the floor)."
+                )
+    return notes
+
+
+def return_ratio_display_table(is_table: pd.DataFrame, ratios: list[str] | None = None) -> pd.DataFrame:
+    """Ratio x fiscal-year text table for Data Explorer (TTM dropped, newest
+    first): the bounded value to 1 decimal, with "▲" on a cell shown at the cap
+    and "▼" on one shown at the floor. Missing values are "—".
+    """
+    ratios = [r for r in (ratios or list(RETURN_RATIO_EXPLAINED)) if r in is_table.index]
+    columns = [c for c in is_table.columns if c != "TTM"]
+    rows = {}
+    for ratio in ratios:
+        values = _numeric_row(is_table, ratio).reindex(columns)
+        flags = return_ratio_flags(is_table, ratio).reindex(columns)
+        cells = []
+        for col in columns:
+            value = values[col]
+            if pd.isna(value):
+                cells.append("—")
+            elif flags[col] and value >= RETURN_RATIO_CAP:
+                cells.append(f"{RETURN_RATIO_CAP:.0f} ▲")
+            elif flags[col] and value <= RETURN_RATIO_FLOOR:
+                cells.append(f"{RETURN_RATIO_FLOOR:.0f} ▼".replace("-", "−"))
+            else:
+                cells.append(f"{value:.1f}")
+        rows[RETURN_RATIO_EXPLAINED[ratio][3]] = cells
+    return pd.DataFrame.from_dict(rows, orient="index", columns=[_fy_label(c) for c in columns])
 
 
 def add_ssgr(is_table: pd.DataFrame, bs_table: pd.DataFrame) -> pd.DataFrame:
@@ -315,7 +489,8 @@ def add_capex_and_ratios(is_table: pd.DataFrame, bs_table: pd.DataFrame) -> pd.D
     LowDebt = Int / OP * 100    (needs no BS data — Int and OP are already on IS)
     CapexNI = Capex / Net * 100
     LiabEquity = (Borr + OL) / NetWorth * 100
-    ROE = Net / NetWorth * 100
+    ROE = Net / NetWorth * 100, bounded via _bounded_return_ratio (ROERaw keeps
+        the unclipped value; NaN where NetWorth <= 0)
     DebtEquity = Borr / NetWorth * 100   (borrowings only, unlike LiabEquity's
         Borr + OL — this is the textbook "Debt/Equity", used by the Vijay Malik screen)
     TotalLiabExEquity = Borr + OL   (the same quantity as LiabEquity's numerator,
@@ -351,7 +526,9 @@ def add_capex_and_ratios(is_table: pd.DataFrame, bs_table: pd.DataFrame) -> pd.D
     is_table.loc["LowDebt"] = (_safe_divide(interest, op) * 100).round(2)
     is_table.loc["CapexNI"] = (_safe_divide(capex, net) * 100).round(2)
     is_table.loc["LiabEquity"] = (_safe_divide(borr_ol, net_worth) * 100).round(2)
-    is_table.loc["ROE"] = (_safe_divide(net, net_worth) * 100).round(2)
+    roe, roe_raw = _bounded_return_ratio(net, net_worth)
+    is_table.loc["ROE"] = roe.round(2)
+    is_table.loc["ROERaw"] = roe_raw.round(2)
     is_table.loc["DebtEquity"] = (_safe_divide(borr, net_worth) * 100).round(2)
     is_table.loc["TotalLiabExEquity"] = borr_ol.round(2)
     is_table.loc["TaxPayoutRatio"] = (_safe_divide(pbt - net, pbt) * 100).round(2)
@@ -374,6 +551,9 @@ def add_roce(is_table: pd.DataFrame, bs_table: pd.DataFrame) -> pd.DataFrame:
         basis — excludes cash and investments, both treated as non-operating
         surplus, from capital employed)
     ROCEExCash = PBIT / CapitalEmployedExCash * 100
+    ROCE, ROCEExCash, MagicROC and MagicROCExCash are all bounded to
+        [RETURN_RATIO_FLOOR, RETURN_RATIO_CAP] via _bounded_return_ratio, with
+        the unclipped value kept as a "{ratio}Raw" row (NaN where base <= 0)
     NCAV = WC - Borr   (Net Current Asset Value, Benjamin Graham's "net-net"
         basis: Current Assets - Total Liabilities excluding equity, i.e.
         OA - (Borr + OL); since WC is already OA - OL, this is just WC - Borr)
@@ -410,13 +590,21 @@ def add_roce(is_table: pd.DataFrame, bs_table: pd.DataFrame) -> pd.DataFrame:
 
     is_table.loc["WC"] = wc.round(2)
     is_table.loc["CapitalEmployed"] = capital_employed.round(2)
-    is_table.loc["ROCE"] = (_safe_divide(pbit, capital_employed) * 100).round(2)
+    roce, roce_raw = _bounded_return_ratio(pbit, capital_employed)
+    is_table.loc["ROCE"] = roce.round(2)
+    is_table.loc["ROCERaw"] = roce_raw.round(2)
     is_table.loc["CapitalEmployedExCash"] = capital_employed_ex_cash.round(2)
-    is_table.loc["ROCEExCash"] = (_safe_divide(pbit, capital_employed_ex_cash) * 100).round(2)
+    roce_ex, roce_ex_raw = _bounded_return_ratio(pbit, capital_employed_ex_cash)
+    is_table.loc["ROCEExCash"] = roce_ex.round(2)
+    is_table.loc["ROCEExCashRaw"] = roce_ex_raw.round(2)
     is_table.loc["NCAV"] = (wc - borr).round(2)
     is_table.loc["NCAVCashInvRec"] = ((cash + inv + rec) - (borr + ol)).round(2)
-    is_table.loc["MagicROC"] = (_safe_divide(pbit, nb + wc) * 100).round(2)
-    is_table.loc["MagicROCExCash"] = (_safe_divide(pbit, nb + wc - cash) * 100).round(2)
+    magic_roc, magic_roc_raw = _bounded_return_ratio(pbit, nb + wc)
+    magic_ex, magic_ex_raw = _bounded_return_ratio(pbit, nb + wc - cash)
+    is_table.loc["MagicROC"] = magic_roc.round(2)
+    is_table.loc["MagicROCRaw"] = magic_roc_raw.round(2)
+    is_table.loc["MagicROCExCash"] = magic_ex.round(2)
+    is_table.loc["MagicROCExCashRaw"] = magic_ex_raw.round(2)
     is_table.loc["CurrentRatio"] = _safe_divide(oa, ol).round(2)
 
     return is_table
@@ -440,9 +628,86 @@ def add_rev_growth(is_table: pd.DataFrame) -> pd.DataFrame:
     return is_table
 
 
+CSCORE_COMPONENTS = ["C1", "C2", "C3", "C4", "C5", "C6"]
+CSCORE_LABELS = {
+    "C1": "Earnings outrunning cash",
+    "C2": "Receivable days rising",
+    "C3": "Inventory days rising",
+    "C4": "Other current assets rising vs revenue",
+    "C5": "Depreciation falling vs fixed assets",
+    "C6": "Rapid asset growth",
+}
+# How many years of C-score components the universe cache stores (Y1..Y3,
+# each comparing year Yk against Y(k+1), so Y1..Y4 of data are needed).
+CSCORE_CACHE_YEARS = 3
+
+
+def cscore_components(is_table: pd.DataFrame, bs_table: pd.DataFrame) -> pd.DataFrame:
+    """Montier's C-score red flags, one tri-state (True = red flag present /
+    False / pd.NA) value per component per completed fiscal year, comparing
+    each year Yk with the year before it, Y(k+1). Rows CSCORE_COMPONENTS,
+    columns the IS table's annual columns (most recent first, no TTM).
+
+    C1 (Net - CFO) rose;  C2 Rec/Rev rose;  C3 Inv/Exp rose (Exp stands in
+    for COGS, which the workbook doesn't have);  C4 OtherCA/Rev rose, where
+    OtherCA = OA - Rec - Inv - Cash (Rec/Inv/Cash are sub-breakdowns already
+    folded into OA — see add_bs_totals);  C5 Dep/NB fell;  C6 TA grew > 10%.
+
+    A component is pd.NA if any input is missing, or a ratio's denominator
+    (Rev, Exp, NB, or the earlier year's TA for C6) is <= 0. Rec = 0 or
+    Inv = 0 are real zeros. Every BS row is aligned to the IS years by
+    column label (like add_roce), so an interim "27H1" BS column never
+    enters the comparison; CFO is additionally read through
+    _annual_flow_cols() since it's a flow.
+    """
+    annual = [c for c in is_table.columns if c != "TTM"]
+    result = pd.DataFrame(pd.NA, index=CSCORE_COMPONENTS, columns=annual, dtype=object)
+    if is_table.empty or bs_table.empty or len(annual) < 2:
+        return result
+
+    def is_row(name):
+        return _numeric_row(is_table, name).reindex(annual)
+
+    def bs_row(name):
+        return _numeric_row(bs_table, name).reindex(annual)
+
+    rev, exp, net, dep = is_row("Rev"), is_row("Exp"), is_row("Net"), is_row("Dep")
+    cfo = _numeric_row(bs_table[_annual_flow_cols(bs_table.columns)], "CFO").reindex(annual)
+    rec, inv, oa, cash, nb = bs_row("Rec"), bs_row("Inv"), bs_row("OA"), bs_row("Cash"), bs_row("NB")
+    if "TA" in bs_table.index:
+        ta = bs_row("TA")
+    else:
+        ta = bs_row("NB") + bs_row("WIP") + bs_row("Invest") + bs_row("OA")
+
+    def rose(series: pd.Series) -> pd.Series:
+        """Tri-state: this year's value > the prior year's (shift(-1) — the
+        columns are most-recent-first)."""
+        prior = series.shift(-1)
+        out = pd.Series(pd.NA, index=annual, dtype=object)
+        ok = series.notna() & prior.notna()
+        out[ok] = (series > prior)[ok]
+        return out
+
+    def ratio(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
+        return (numerator / denominator).where(denominator > 0)
+
+    result.loc["C1"] = rose(net - cfo)
+    result.loc["C2"] = rose(ratio(rec, rev))
+    result.loc["C3"] = rose(ratio(inv, exp))
+    result.loc["C4"] = rose(ratio(oa - rec - inv - cash, rev))
+    result.loc["C5"] = rose(-ratio(dep, nb))  # "fell" == the negative rose
+    growth = (ta / ta.shift(-1) - 1).where(ta.shift(-1) > 0)
+    c6 = pd.Series(pd.NA, index=annual, dtype=object)
+    c6[growth.notna()] = (growth > 0.10)[growth.notna()]
+    result.loc["C6"] = c6
+    return result
+
+
 # Extra IS rows the CCP screen needs cached, beyond whatever MOAT_METRIC_CONFIG
 # already requires (ROCE/ROCEExCash are already covered via the Nalanda's F entries).
 CCP_EXTRA_CACHE_ROWS = {"RevGrowth"}
+# Same idea for the Nalanda Funnel's D1 "every year" debt check.
+NALANDA_FUNNEL_EXTRA_CACHE_ROWS = {"DebtEquity"}
 
 # Raw (non-ratio) IS rows cached as "{row} Y1..Y10 (Cr)" for the bottom-up
 # macro rollup (Macro page) — summed across the whole universe per year, not
@@ -632,6 +897,14 @@ def _company_market_data(symbol: str, sheets: dict[str, pd.DataFrame]) -> dict:
     return {"price": price, "pe": pe, "market_cap_cr": market_cap_cr}
 
 
+def _latest_bs_value(balance_sheet: pd.DataFrame, row: str) -> float:
+    """A point-in-time BS row's value in the latest column, interim H1/H2
+    included (same basis as `Cash Latest (Cr)`)."""
+    if balance_sheet.empty or row not in balance_sheet.index:
+        return float("nan")
+    return float(pd.to_numeric(pd.Series([balance_sheet.loc[row, balance_sheet.columns[0]]]), errors="coerce").iloc[0])
+
+
 def build_universe_cache(
     sheets: dict[str, pd.DataFrame], progress_callback=None
 ) -> pd.DataFrame:
@@ -676,7 +949,9 @@ def build_universe_cache(
     narrowly cached at just the two years this screen's fresh-equity gate
     needs) and `OI Y1 (Cr)` (the raw sheet row, latest year only).
     """
-    rows_needed = {config["row"] for config in MOAT_METRIC_CONFIG.values()} | CCP_EXTRA_CACHE_ROWS
+    rows_needed = (
+        {config["row"] for config in MOAT_METRIC_CONFIG.values()} | CCP_EXTRA_CACHE_ROWS | NALANDA_FUNNEL_EXTRA_CACHE_ROWS
+    )
     symbols = sheets["Industry"]["Symbol"].dropna().unique()
     total = len(symbols)
     rows = []
@@ -736,7 +1011,22 @@ def build_universe_cache(
             if "NetWorth" in income_statement.index and len(annual_cols) > 7 else float("nan"),
             "OI Y1 (Cr)": income_statement.loc["OI", annual_cols[0]]
             if "OI" in income_statement.index and annual_cols else float("nan"),
+            # Magic Formula inputs: operating EBIT (TTM, else latest annual)
+            # and the latest balance sheet, interim H1/H2 column included.
+            "OpEBIT TTM (Cr)": op_ebit_ttm(quarterly),
+            "OpEBIT Latest (Cr)": income_statement.loc["OpEBIT", annual_cols[0]]
+            if "OpEBIT" in income_statement.index and annual_cols else float("nan"),
+            "Borr Latest (Cr)": _latest_bs_value(balance_sheet, "Borr"),
+            "NB Latest (Cr)": _latest_bs_value(balance_sheet, "NB"),
+            "WC Latest (Cr)": _latest_bs_value(balance_sheet, "OA") - _latest_bs_value(balance_sheet, "OL"),
+            "Invest Latest (Cr)": _latest_bs_value(balance_sheet, "Invest"),
         }
+        if pd.notna(row["OpEBIT TTM (Cr)"]):
+            row["OpEBIT Basis"] = "TTM"
+        elif pd.notna(row["OpEBIT Latest (Cr)"]):
+            row["OpEBIT Basis"] = f"Annual FY{annual_cols[0]}"
+        else:
+            row["OpEBIT Basis"] = ""
 
         # The TTM window itself (quarterly.iloc[:, :4]) is already computed by
         # add_ttm_column; the 4 quarters before it have no existing computation
@@ -757,6 +1047,24 @@ def build_universe_cache(
             row_values = _numeric_row(income_statement, is_row)
             for y in range(10):
                 row[f"{is_row} Y{y + 1} (%)"] = row_values[annual_cols[y]] if y < len(annual_cols) else float("nan")
+
+        # NetWorth Y1..Y10 (Cr) — the Nalanda Funnel's D1 "every year" debt
+        # check fails a year with NetWorth <= 0. Overwrites the narrower
+        # NetWorth Y1/Y8 (Cr) values above with the same numbers.
+        net_worth_values = _numeric_row(income_statement, "NetWorth")
+        for y in range(10):
+            row[f"NetWorth Y{y + 1} (Cr)"] = (
+                net_worth_values[annual_cols[y]] if y < len(annual_cols) else float("nan")
+            )
+
+        # Montier's C-score components (Nalanda Funnel gate O5): no
+        # adjustable thresholds, so the per-year flags themselves are cached.
+        components = cscore_components(income_statement, balance_sheet)
+        for k in range(1, CSCORE_CACHE_YEARS + 1):
+            for comp in CSCORE_COMPONENTS:
+                row[f"CScore {comp} Y{k}"] = (
+                    components.loc[comp, annual_cols[k - 1]] if k <= len(annual_cols) else pd.NA
+                )
 
         int_values = _numeric_row(income_statement, "Int")
         cfo_values = _numeric_row(balance_sheet, "CFO")
@@ -781,7 +1089,16 @@ def build_universe_cache(
 
         if progress_callback and (i % 25 == 0 or i == total - 1):
             progress_callback(i + 1, total)
-    return pd.DataFrame(rows)
+    result = pd.DataFrame(rows)
+    for col in cscore_cache_columns():
+        if col in result.columns:
+            result[col] = result[col].astype("boolean")
+    return result
+
+
+def cscore_cache_columns() -> list[str]:
+    """`CScore C1 Y1` .. `CScore C6 Y3` — the cached C-score component flags."""
+    return [f"CScore {c} Y{k}" for k in range(1, CSCORE_CACHE_YEARS + 1) for c in CSCORE_COMPONENTS]
 
 
 def merge_market_data(universe: pd.DataFrame, sheets: dict[str, pd.DataFrame]) -> pd.DataFrame:
@@ -817,6 +1134,70 @@ def merge_market_data(universe: pd.DataFrame, sheets: dict[str, pd.DataFrame]) -
     # (e.g. _cagr_pct's non-positive endpoints).
     result["Market Cap (Cr)"] = market_cap.mask(market_cap <= 0)
 
+    return result
+
+
+# Ownership columns Nachiket maintains in the `Industry` sheet (Nalanda
+# Funnel risk gates O1-O4). Edited far more often than fundamentals, so they
+# are merged fresh on every page load like Market data, never cached.
+OWNERSHIP_TEXT_COLUMNS = ["Owner type", "Group", "Diversified / holdco"]
+OWNERSHIP_NUMERIC_COLUMNS = ["Promoter holding", "Pledged percentage", "Change in promoter holding"]
+OWNERSHIP_COLUMNS = OWNERSHIP_TEXT_COLUMNS + OWNERSHIP_NUMERIC_COLUMNS
+OWNER_TYPES = [
+    "Government",
+    "MNC subsidiary",
+    "Indian promoter",
+    "No promoter",
+    "PE / financial investor",
+    "Foreign promoter (non-MNC)",
+]
+PROMOTER_OWNER_TYPES = {"Indian promoter", "Foreign promoter (non-MNC)"}
+
+
+def _clean_text(series: pd.Series) -> pd.Series:
+    """Stripped text as an object Series, pd.NA for blank/missing."""
+    def clean(value):
+        if value is None or (not isinstance(value, str) and pd.isna(value)):
+            return pd.NA
+        text = str(value).strip()
+        return text if text else pd.NA
+
+    return series.map(clean).astype(object)
+
+
+def merge_ownership_data(universe: pd.DataFrame, sheets: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """Left-merge the six OWNERSHIP_COLUMNS from the `Industry` sheet onto
+    `universe` by Symbol — uncached, like merge_market_data, since this data
+    changes far more often than the once-a-year fundamentals cache.
+
+    A missing sheet or column comes back as an all-NA column (the gates that
+    need it then return pd.NA) rather than raising. Text is stripped;
+    `Owner type` is matched to OWNER_TYPES case-insensitively (an unknown
+    value is kept as typed, so gate O1 can report it); `Diversified /
+    holdco` becomes "Y" if it reads y/Y, "N" for anything else, NA if blank;
+    the three numeric columns go through pd.to_numeric(errors="coerce").
+    """
+    result = universe.drop(columns=[c for c in OWNERSHIP_COLUMNS if c in universe.columns])
+    industry = sheets.get("Industry")
+    present = [c for c in OWNERSHIP_COLUMNS if industry is not None and c in industry.columns]
+    if industry is not None and "Symbol" in industry.columns and present:
+        source = industry[["Symbol", *present]].drop_duplicates(subset="Symbol", keep="first")
+        result = result.merge(source, on="Symbol", how="left")
+    for col in OWNERSHIP_COLUMNS:
+        if col not in result.columns:
+            result[col] = pd.NA
+
+    canonical = {owner.lower(): owner for owner in OWNER_TYPES}
+    owner = _clean_text(result["Owner type"])
+    result["Owner type"] = owner.map(lambda v: canonical.get(v.lower(), v) if isinstance(v, str) else pd.NA).astype(object)
+    result["Group"] = _clean_text(result["Group"])
+    diversified = _clean_text(result["Diversified / holdco"])
+    result["Diversified / holdco"] = diversified.map(
+        lambda v: ("Y" if v.upper() == "Y" else "N") if isinstance(v, str) else pd.NA
+    ).astype(object)
+    for col in OWNERSHIP_NUMERIC_COLUMNS:
+        stripped = result[col].map(lambda v: v.strip() if isinstance(v, str) else v)
+        result[col] = pd.to_numeric(stripped, errors="coerce").astype("float64")
     return result
 
 
@@ -1071,57 +1452,166 @@ def industry_scalar_thresholds(
     return thresholds.where(counts >= min_companies, fallback)
 
 
+HEATMAP_COLUMNS = [
+    "Industry", "Metric", "Value", "Normalized", "Rank", "Of", "Count", "Status", "Label", "Note",
+    "Universe Median", "Universe Label",
+]
+
+
+def _heatmap_metric_config(metric) -> dict:
+    """Accept either a plain `(row, label, direction)` tuple or a dict with
+    those keys plus optional `skip_financials` (bool) and `fmt` ("pct")."""
+    if isinstance(metric, dict):
+        config = dict(metric)
+    else:
+        row, label, direction = metric
+        config = {"row": row, "label": label, "direction": direction}
+    config.setdefault("skip_financials", False)
+    config.setdefault("fmt", "pct")
+    return config
+
+
+def format_heatmap_value(value, fmt: str = "pct") -> str:
+    """A heatmap cell's text: "18%" (no decimals), or one decimal when the
+    absolute value is under 10 ("4.5%"). Missing -> ""."""
+    if value is None or pd.isna(value):
+        return ""
+    value = float(value)
+    text = f"{value:.1f}" if abs(value) < 10 else f"{value:.0f}"
+    text = text.replace("-", "−")
+    return f"{text}%" if fmt == "pct" else text
+
+
+def _metric_values(universe: pd.DataFrame, row: str) -> pd.Series:
+    y1_col = f"{row} Y1 (%)"
+    col = y1_col if y1_col in universe.columns else row
+    return pd.to_numeric(universe[col], errors="coerce")
+
+
 def industry_metric_heatmap_frame(
-    universe: pd.DataFrame, metrics: list[tuple[str, str, str]], min_companies: int = 5, group_col: str = "Industry"
+    universe: pd.DataFrame, metrics: list, min_companies: int = 5, group_col: str = "Industry"
 ) -> pd.DataFrame:
-    """Industry x metric frame for a heatmap: for each `(row, label,
-    direction)` in `metrics`, the group's median of that row's latest-year
-    value (`"{row} Y1 (%)"` if that column family exists, else `row` read
-    directly — so an already-scalar column like `"SSGR (%)"` works too,
-    passed as `row` itself). Grouped by `group_col` (defaults to "Industry";
-    pass e.g. "Basic Industry" or "Sector" for a different classification
-    level — the output column is always labeled "Industry" regardless, so
-    callers/chart helpers never need to know which level was used). Groups
-    with fewer than `min_companies` usable values are dropped, same
-    reliability bar as `industry_metric_thresholds`.
+    """Industry x metric frame for the Industries page heatmap: for each metric
+    (a `(row, label, direction)` tuple or a dict that can also carry
+    `skip_financials`/`fmt`), the group's median of that row's latest-year value
+    (`"{row} Y1 (%)"` if that column family exists, else `row` read directly,
+    so an already-scalar column like `"SSGR (%)"` works too). Grouped by
+    `group_col`; the output column is always labeled "Industry".
 
-    Each metric's values are then min-max normalized to 0-1 *within that
-    metric's own column*, flipped for `direction="lower"` so `1.0` always
-    means "best in class" regardless of the metric's natural direction —
-    letting one sequential color scale span the whole grid meaningfully
-    despite the metrics having different units/scales.
+    Every cell has a Status:
+      "ok"  - at least `min_companies` companies with a value
+      "few" - fewer than that (Value/Normalized NaN)
+      "n/a" - the metric has `skip_financials` and the group is a financial one
+              (is_financial_group); takes priority over "few"
+    A group with no "ok" cell at all is dropped.
 
-    Returns a long-format frame: Industry, Metric, Value (the real median,
-    for a tooltip), Normalized (for color) — ready for `render_heatmap_chart`.
+    Colour is a percentile rank within each metric's column, over the "ok"
+    cells only: `(rank - 1) / (n - 1)` with average ranks for ties (0.5 when
+    only one group is eligible), flipped for direction="lower" so 1.0 is always
+    best. Unlike min-max scaling, one extreme group can't squash the rest into
+    one end of the scale. `Rank` (1 = best, ties share the better rank) and
+    `Of` (eligible groups) are for the tooltip, `Universe Median` is the
+    median across every company (financial companies excluded for
+    `skip_financials` metrics), a fixed reference point.
+
+    Ranks are computed on every eligible group, so filtering the result for
+    display (a Sector filter, a Rows limit) never changes a cell's colour.
     """
-    groups = universe[group_col].rename("Industry")
+    columns = HEATMAP_COLUMNS
+    if group_col not in universe.columns or universe.empty:
+        return pd.DataFrame(columns=columns)
+    groups = universe[group_col]
+    all_groups = sorted(groups.dropna().unique())
+    financial_groups = is_financial_group(universe, group_col)
+    company_is_financial = groups.map(financial_groups).fillna(False).astype(bool)
+
     rows = []
-    for row, label, direction in metrics:
-        y1_col = f"{row} Y1 (%)"
-        col = y1_col if y1_col in universe.columns else row
-        values = pd.to_numeric(universe[col], errors="coerce")
+    for metric in metrics:
+        config = _heatmap_metric_config(metric)
+        values = _metric_values(universe, config["row"])
         grouped = values.groupby(groups)
-        counts = grouped.transform("count")
-        medians = grouped.transform("median")
+        counts = grouped.count().reindex(all_groups).fillna(0).astype(int)
+        medians = grouped.median().reindex(all_groups)
 
-        usable = pd.DataFrame({"Industry": groups, "Median": medians, "Count": counts})
-        usable = usable[usable["Count"] >= min_companies].drop_duplicates("Industry")
-        if usable.empty:
-            continue
+        status = pd.Series("ok", index=all_groups, dtype="object")
+        status[counts < min_companies] = "few"
+        if config["skip_financials"]:
+            status[financial_groups.reindex(all_groups).fillna(False).astype(bool)] = "n/a"
 
-        lo, hi = usable["Median"].min(), usable["Median"].max()
-        span = hi - lo
-        if span == 0:
-            normalized = pd.Series(0.5, index=usable.index)
+        ok = status == "ok"
+        ok_medians = medians[ok]
+        n = len(ok_medians)
+        normalized = pd.Series(np.nan, index=all_groups)
+        rank = pd.Series(np.nan, index=all_groups)
+        if n == 1:
+            normalized[ok] = 0.5
+            rank[ok] = 1
+        elif n > 1:
+            ascending_rank = ok_medians.rank(method="average")
+            norm = (ascending_rank - 1) / (n - 1)
+            if config["direction"] == "lower":
+                norm = 1 - norm
+            normalized[ok] = norm
+            rank[ok] = ok_medians.rank(method="min", ascending=config["direction"] == "lower")
+
+        if config["skip_financials"]:
+            universe_values = values[~company_is_financial]
         else:
-            normalized = (usable["Median"] - lo) / span
-            if direction == "lower":
-                normalized = 1 - normalized
+            universe_values = values
+        universe_median = universe_values.median()
 
-        for industry, value, norm in zip(usable["Industry"], usable["Median"], normalized):
-            rows.append({"Industry": industry, "Metric": label, "Value": round(float(value), 2), "Normalized": float(norm)})
+        for group in all_groups:
+            cell_status = status[group]
+            value = medians[group] if cell_status == "ok" else np.nan
+            if cell_status == "ok":
+                label = format_heatmap_value(value, config["fmt"])
+                note = f"Rank {int(rank[group])} of {n} (1 = best)"
+            elif cell_status == "n/a":
+                label = "n/a"
+                note = "Doesn't apply to lenders and insurers"
+            else:
+                label = "few"
+                note = f"Only {counts[group]} companies with data (minimum {min_companies})"
+            rows.append({
+                "Industry": group,
+                "Metric": config["label"],
+                "Value": round(float(value), 2) if pd.notna(value) else np.nan,
+                "Normalized": float(normalized[group]) if pd.notna(normalized[group]) else np.nan,
+                "Rank": rank[group],
+                "Of": n,
+                "Count": int(counts[group]),
+                "Status": cell_status,
+                "Label": label,
+                "Note": note,
+                "Universe Median": universe_median,
+                "Universe Label": format_heatmap_value(universe_median, config["fmt"]),
+            })
 
-    return pd.DataFrame(rows, columns=["Industry", "Metric", "Value", "Normalized"])
+    frame = pd.DataFrame(rows, columns=columns)
+    if frame.empty:
+        return frame
+    keep = frame.groupby("Industry")["Status"].transform(lambda s: (s == "ok").any())
+    return frame[keep].reset_index(drop=True)
+
+
+def heatmap_sort_order(frame: pd.DataFrame, sort_by: str | None = None) -> list[str]:
+    """Group order for the heatmap, best first. `sort_by=None` (or "Overall")
+    is the mean of each group's Normalized over its "ok" cells; a metric label
+    sorts by that metric's Normalized (already flipped so higher is better),
+    with groups that are "n/a"/"few" there going last. Ties by name."""
+    if frame.empty:
+        return []
+    groups = sorted(frame["Industry"].unique())
+    ok = frame[frame["Status"] == "ok"]
+    if sort_by in (None, "Overall", "Overall (average rank)"):
+        score = ok.groupby("Industry")["Normalized"].mean()
+    else:
+        score = ok[ok["Metric"] == sort_by].set_index("Industry")["Normalized"]
+    order = pd.DataFrame({"Industry": groups})
+    order["Score"] = order["Industry"].map(score)
+    order["Missing"] = order["Score"].isna()
+    order = order.sort_values(["Missing", "Score", "Industry"], ascending=[True, False, True])
+    return order["Industry"].tolist()
 
 
 def industry_metric_spread_frame(
@@ -1148,6 +1638,204 @@ def industry_metric_spread_frame(
 
     counts = frame.groupby("Industry")["Value"].transform("count")
     return frame[counts >= min_companies].reset_index(drop=True)
+
+
+# --- Industries page: shared Show controls (Spec 2) ----------------------------
+
+LEVEL_PLURALS = {
+    "Basic Industry": "basic industries",
+    "Industry": "industries",
+    "Sector": "sectors",
+    "Macro-economic Sector": "macro-economic sectors",
+}
+
+
+def level_plural(level: str) -> str:
+    """The level's name lower-cased and pluralised, e.g. "basic industries"."""
+    return LEVEL_PLURALS.get(level, f"{level.lower()}s")
+
+
+def group_parent_sector(universe: pd.DataFrame, group_col: str) -> pd.Series:
+    """group -> its most common Sector among the group's companies (ties go to
+    the alphabetically first sector, so the result is deterministic). Indexed
+    by group name. At group_col="Sector" each group maps to itself."""
+    if "Sector" not in universe.columns or group_col not in universe.columns:
+        return pd.Series(dtype="object")
+    if group_col == "Sector":
+        sectors = sorted(universe["Sector"].dropna().unique())
+        return pd.Series(sectors, index=sectors, dtype="object")
+    pairs = universe[[group_col, "Sector"]].dropna()
+    if pairs.empty:
+        return pd.Series(dtype="object")
+    counts = pairs.groupby([group_col, "Sector"]).size().reset_index(name="n")
+    counts = counts.sort_values([group_col, "n", "Sector"], ascending=[True, False, True])
+    parent = counts.drop_duplicates(group_col).set_index(group_col)["Sector"]
+    parent.index.name = None
+    return parent
+
+
+def is_financial_group(universe: pd.DataFrame, group_col: str) -> pd.Series:
+    """group -> True if it is a lender/insurer group: its parent sector
+    (group_parent_sector) is FINANCIAL_SECTOR, or, at Macro-economic Sector
+    level, the group's own name is. Indexed by group name."""
+    if group_col not in universe.columns:
+        return pd.Series(dtype="bool")
+    groups = pd.Index(sorted(universe[group_col].dropna().unique()))
+    if group_col == "Macro-economic Sector":
+        return pd.Series(groups == FINANCIAL_SECTOR, index=groups, dtype="bool")
+    parent = group_parent_sector(universe, group_col).reindex(groups)
+    return (parent == FINANCIAL_SECTOR).astype("bool")
+
+
+def select_display_rows(ordered_groups: list, n: int | None) -> tuple[list, int]:
+    """Which already-sorted groups to draw under a Rows limit of `n`: the first
+    ceil(n/2) and the last floor(n/2), so both the best and the worst show.
+    `n=None` (All) or n >= the group count shows everything. Returns
+    (shown, hidden_count)."""
+    ordered_groups = list(ordered_groups)
+    if n is None or n >= len(ordered_groups):
+        return ordered_groups, 0
+    top = -(-n // 2)
+    bottom = n // 2
+    shown = ordered_groups[:top] + (ordered_groups[-bottom:] if bottom else [])
+    return shown, len(ordered_groups) - n
+
+
+def gap_row_label(hidden_count: int) -> str:
+    return f"··· {hidden_count} more ···"
+
+
+def display_order_with_gap(ordered_groups: list, n: int | None) -> tuple[list, str | None]:
+    """select_display_rows plus the non-data gap row placed between the top and
+    bottom halves. Returns (order, gap_label or None)."""
+    shown, hidden = select_display_rows(ordered_groups, n)
+    if not hidden:
+        return shown, None
+    top = -(-n // 2)
+    gap = gap_row_label(hidden)
+    return shown[:top] + [gap] + shown[top:], gap
+
+
+# --- Industries page: spread range chart (Spec 4) --------------------------------
+
+SPREAD_SUMMARY_COLUMNS = [
+    "Industry", "Count", "P10", "P25", "Median", "P75", "P90", "IQR",
+    "Lowest", "Lowest Value", "Highest", "Highest Value",
+]
+
+
+def metric_direction(row: str) -> str:
+    """"higher" or "lower" for an IS row, read from MOAT_METRIC_CONFIG (the
+    first config using that row); "higher" if no config mentions it."""
+    for config in MOAT_METRIC_CONFIG.values():
+        if config["row"] == row:
+            return config["direction"]
+    return "higher"
+
+
+def industry_metric_spread_summary(
+    universe: pd.DataFrame, row: str, min_companies: int = 5, group_col: str = "Industry"
+) -> pd.DataFrame:
+    """One row per group (column labeled "Industry" whatever the level) with
+    at least `min_companies` usable `"{row} Y1 (%)"` values: Count, the
+    10/25/50/75/90th percentiles, IQR, and the lowest/highest company (symbol
+    and value). Quantiles use every company in the group, never clipped."""
+    frame = industry_metric_spread_frame(universe, row, min_companies=min_companies, group_col=group_col)
+    if frame.empty:
+        return pd.DataFrame(columns=SPREAD_SUMMARY_COLUMNS)
+    grouped = frame.groupby("Industry")["Value"]
+    summary = pd.DataFrame({
+        "Count": grouped.count(),
+        "P10": grouped.quantile(0.10),
+        "P25": grouped.quantile(0.25),
+        "Median": grouped.median(),
+        "P75": grouped.quantile(0.75),
+        "P90": grouped.quantile(0.90),
+    })
+    summary["IQR"] = summary["P75"] - summary["P25"]
+    lowest = frame.loc[grouped.idxmin()].set_index("Industry")
+    highest = frame.loc[grouped.idxmax()].set_index("Industry")
+    summary["Lowest"] = lowest["Symbol"]
+    summary["Lowest Value"] = lowest["Value"]
+    summary["Highest"] = highest["Symbol"]
+    summary["Highest Value"] = highest["Value"]
+    summary.index.name = "Industry"
+    return summary.reset_index()[SPREAD_SUMMARY_COLUMNS]
+
+
+def spread_axis_domain(values, lo_pct: float = 0.02, hi_pct: float = 0.98) -> tuple[float, float]:
+    """Axis domain covering the bulk of companies: the lo_pct..hi_pct quantiles
+    of `values` (pass the whole universe, so the axis doesn't move when the
+    display is filtered), rounded outward to a multiple of 5 (10 when the
+    range is wider than 60) and always including 0."""
+    values = pd.to_numeric(pd.Series(values), errors="coerce").dropna()
+    if values.empty:
+        return (0.0, 100.0)
+    lo, hi = float(values.quantile(lo_pct)), float(values.quantile(hi_pct))
+    lo, hi = min(lo, 0.0), max(hi, 0.0)
+    step = 5.0 if hi - lo <= 60 else 10.0
+    lo = float(np.floor(lo / step) * step)
+    hi = float(np.ceil(hi / step) * step)
+    if lo == hi:
+        hi = lo + step
+    return (lo + 0.0, hi + 0.0)
+
+
+EDGE_COUNT_COLUMNS = ["Industry", "Below", "Above", "Below Detail", "Above Detail"]
+
+
+def _format_pct(value: float) -> str:
+    return f"{value:.0f}%".replace("-", "−")
+
+
+def edge_counts(frame: pd.DataFrame, domain: tuple[float, float], max_symbols: int = 5) -> pd.DataFrame:
+    """Per group, how many companies (rows of industry_metric_spread_frame) lie
+    beyond each edge of `domain`, with a tooltip text listing up to
+    `max_symbols` of them, most extreme first, e.g. "3 companies above 120%:
+    ABC 340%, DEF 210%, GHI 150%". Only groups with at least one such company."""
+    lo, hi = domain
+
+    def detail(part: pd.DataFrame, word: str, edge: float) -> str:
+        if part.empty:
+            return ""
+        noun = "company" if len(part) == 1 else "companies"
+        head = part.head(max_symbols)
+        listed = ", ".join(f"{sym} {_format_pct(val)}" for sym, val in zip(head["Symbol"], head["Value"]))
+        return f"{len(part)} {noun} {word} {_format_pct(edge)}: {listed}"
+
+    rows = []
+    for group, sub in frame.groupby("Industry"):
+        below = sub[sub["Value"] < lo].sort_values("Value")
+        above = sub[sub["Value"] > hi].sort_values("Value", ascending=False)
+        if below.empty and above.empty:
+            continue
+        rows.append({
+            "Industry": group,
+            "Below": len(below),
+            "Above": len(above),
+            "Below Detail": detail(below, "below", lo),
+            "Above Detail": detail(above, "above", hi),
+        })
+    return pd.DataFrame(rows, columns=EDGE_COUNT_COLUMNS)
+
+
+SPREAD_SORT_OPTIONS = ["Median, best first", "Spread (IQR), widest first", "Name"]
+
+
+def spread_sort_order(summary: pd.DataFrame, sort_by: str, direction: str = "higher") -> list[str]:
+    """Group order for the range chart. "Median, best first" (highest median
+    first, or lowest first when `direction="lower"`), "Spread (IQR), widest
+    first", or "Name". Ties broken by name."""
+    if summary.empty:
+        return []
+    frame = summary[["Industry", "Median", "IQR"]].copy()
+    if sort_by.startswith("Median"):
+        frame = frame.sort_values(["Median", "Industry"], ascending=[direction == "lower", True])
+    elif sort_by.startswith("Spread"):
+        frame = frame.sort_values(["IQR", "Industry"], ascending=[False, True])
+    else:
+        frame = frame.sort_values("Industry")
+    return frame["Industry"].tolist()
 
 
 def _pooled_median(universe: pd.DataFrame, industries: pd.Series, columns: list[str], min_companies: int) -> pd.Series:
@@ -1848,145 +2536,8 @@ LIFECYCLE_PHASES = ["Emergent", "Growth", "Mature", "Decline"]
 LIFECYCLE_LEVELS = ["Basic Industry", "Industry", "Sector", "Macro-economic Sector"]
 
 
-def industry_lifecycle_trend(
-    universe: pd.DataFrame,
-    group_col: str,
-    group_value: str,
-    years: int = 10,
-    mature_growth_threshold: float = 8.0,
-) -> pd.DataFrame:
-    """Classic industry-life-cycle read for one specific group: a 10-year
-    revenue S-curve (`Revenue (Cr)`), its own YoY growth rate (`Growth (%)`),
-    a smoothed revenue-share `HHI`, and a per-year `Phase` classification
-    (`LIFECYCLE_PHASES`) derived from just those two signals.
-
-    `Revenue (Cr)` reuses `aggregate_universe_by_year(subset, "Rev", "Cr",
-    years)` unmodified — it already sums whatever subset of `universe` it's
-    given, so filtering to `group_col == group_value` first is all that's
-    needed. `Growth (%)` is this summed series' *own* `.pct_change()` — the
-    S-curve's own slope — deliberately not a median of each company's own
-    growth rate (`industry_metric_median_trend(..., "RevGrowth")`, used
-    elsewhere on this page), since a median-of-individual-companies is
-    exactly the shape of thing a single outlier-prone small company can skew
-    (the same class of bug already fixed once this session for the
-    scorecard's `Growth Δ`). `HHI` reuses
-    `industry_revenue_concentration_trend` unmodified, smoothed with a
-    3-year trailing rolling mean before its own direction is read, to damp
-    the year-to-year noise a thin group's revenue-share HHI can otherwise
-    show (same concern, same fix shape as that earlier bug).
-
-    Phase rule, per year (chronological, oldest first):
-    - `Growth < 0` -> Decline
-    - `0 <= Growth < mature_growth_threshold` -> Mature
-    - `Growth >= mature_growth_threshold` and smoothed-HHI flat/falling
-      (fragmenting -- new entrants still piling in) -> Growth
-    - `Growth >= mature_growth_threshold` and smoothed-HHI rising (still
-      concentrated among early movers) -> Emergent
-    - No prior year to compute `Growth` from (the oldest year) -> `pd.NA`
-
-    `mature_growth_threshold` is the one judgment call made an adjustable
-    knob (a page slider), same "make the threshold a control, not a
-    hardcoded constant" convention as every other screen in this app.
-    """
-    subset = universe[universe[group_col] == group_value]
-    revenue = aggregate_universe_by_year(subset, "Rev", "Cr", years).iloc[::-1]
-    growth = revenue.pct_change() * 100
-
-    hhi = industry_revenue_concentration_trend(universe, group_col, group_value, years).iloc[::-1]
-    hhi_smooth = hhi.rolling(3, min_periods=1).mean()
-    hhi_delta = hhi_smooth.diff()
-
-    phases = []
-    for g, hd in zip(growth, hhi_delta):
-        if pd.isna(g):
-            phases.append(pd.NA)
-        elif g < 0:
-            phases.append("Decline")
-        elif g < mature_growth_threshold:
-            phases.append("Mature")
-        elif pd.isna(hd) or hd <= 0:
-            phases.append("Growth")
-        else:
-            phases.append("Emergent")
-
-    return pd.DataFrame(
-        {
-            "Revenue (Cr)": revenue.round(2),
-            "Growth (%)": growth.round(2),
-            "HHI": hhi.round(1),
-            "Phase": phases,
-        }
-    )
-
-
-def industry_lifecycle_points(lifecycle_frame: pd.DataFrame) -> dict[str, str | None]:
-    """First chronological year of each named phase transition in
-    `lifecycle_frame["Phase"]` (from `industry_lifecycle_trend`) --
-    Emergent->Growth is the "Annealing point," Growth->Mature the "Shakeout
-    point," Mature->Decline the "Disruption point." `None` for a transition
-    that never occurs in the window (e.g. an industry that was already
-    Mature for the whole 10 years has no Annealing or Shakeout point to
-    find) -- callers show "Not observed in this window," never a guess.
-    Only the *first* occurrence of each transition is kept, scanning
-    oldest-to-latest, even if the phase sequence flips back and forth.
-    """
-    transition_names = {
-        ("Emergent", "Growth"): "Annealing",
-        ("Growth", "Mature"): "Shakeout",
-        ("Mature", "Decline"): "Disruption",
-    }
-    points: dict[str, str | None] = {"Annealing": None, "Shakeout": None, "Disruption": None}
-    prev_phase = None
-    for year, phase in lifecycle_frame["Phase"].items():
-        if pd.isna(phase):
-            continue
-        if prev_phase is not None:
-            name = transition_names.get((prev_phase, phase))
-            if name is not None and points[name] is None:
-                points[name] = year
-        prev_phase = phase
-    return points
-
-
-def industry_lifecycle_summary(
-    universe: pd.DataFrame,
-    levels: list[str] = LIFECYCLE_LEVELS,
-    years: int = 10,
-    mature_growth_threshold: float = 8.0,
-    min_companies: int = 5,
-) -> pd.DataFrame:
-    """One row per classification level in `levels`, counting how many of
-    that level's groups are *currently* (their latest year) in each
-    `LIFECYCLE_PHASES` phase — the cross-tab answer to "how many Basic
-    Industries/Industries/Sectors/Macro-economic Sectors are in which
-    stage," across all 4 levels in one shot.
-
-    Reuses `industry_lifecycle_trend` exactly as-is, once per group (not a
-    new classification formula) — a group with fewer than `min_companies`
-    companies (same reliability bar as every other industry-level stat in
-    this app) or whose entire `Phase` history is `NaN` (not enough year-over-
-    year history to classify even one year) is tallied under its own
-    `Not Classified` column instead of silently dropped, so a level's row
-    always sums to its real group count.
-    """
-    rows = []
-    for level in levels:
-        counts = {phase: 0 for phase in LIFECYCLE_PHASES}
-        counts["Not Classified"] = 0
-        for group_value, group_universe in universe.groupby(level):
-            if len(group_universe) < min_companies:
-                counts["Not Classified"] += 1
-                continue
-            lifecycle = industry_lifecycle_trend(
-                universe, level, group_value, years=years, mature_growth_threshold=mature_growth_threshold
-            )
-            current_phase = lifecycle["Phase"].dropna()
-            if current_phase.empty:
-                counts["Not Classified"] += 1
-            else:
-                counts[current_phase.iloc[-1]] += 1
-        rows.append({"Level": level, **counts})
-    return pd.DataFrame(rows).set_index("Level")
+# The industry life-cycle method (trend, transition points, summary) lives in
+# lifecycle.py since Spec 5 replaced it.
 
 
 def metric_moat_passes(
@@ -2353,49 +2904,156 @@ def company_vantage_metrics(
     }
 
 
-def magic_formula_ranking(universe: pd.DataFrame, roc_column: str, min_market_cap: float) -> pd.DataFrame:
-    """Joel Greenblatt's "Magic Formula": rank companies by Earnings Yield and
-    by Return on Capital, sum the two ranks into a Total Rank, then rank that
-    sum into a Magic Rank (1 = best). Returns every eligible/ranked company,
-    sorted by Magic Rank — callers `.head(10)` for the usual "top 10" display;
-    a single company's row can also be looked up directly to report its rank
-    even when it falls outside the top 10.
+# Stored in snapshots; bumped whenever ranks change. 2: operating TTM EBIT, real EV.
+# 3: ROC ranked uncapped; capital ≤ 0 excluded ("SPEC - Magic Formula ROC ranking.md").
+MAGIC_FORMULA_VERSION = 3
+MAGIC_FORMULA_BASES = {"plain": "Plain WC", "ex_cash": "Ex Cash"}
+MAGIC_FORMULA_LISTS = {"Magic Formula – Plain WC": "plain", "Magic Formula – Ex Cash": "ex_cash"}
+MAGIC_FORMULA_OI_FLAG_SHARE = 50.0  # % of PBIT
+MAGIC_FORMULA_HIGH_ROC_FLAG = 200.0  # %: above this, flag a very small capital base (no effect on rank)
+MAGIC_FORMULA_EXCLUSION_REASONS = [
+    "Financial, power or utility sector",
+    "Missing data",
+    "Net cash exceeds market cap",
+    "EBIT ≤ 0",
+    "Capital ≤ 0 (ROC not meaningful)",
+]
 
-    EV (Enterprise Value) = Market Cap (Cr) + TotalLiabExEquity Latest (Cr)
-        (Borr + OL — the same "liabilities excluding equity" basis established
-        for the Net-Net screen; adding liabilities *including* equity would
-        double-count equity, since Market Cap already prices it)
-    Earnings Yield (%) = PBIT Latest (Cr) / EV * 100
-    ROC (%) = `roc_column` ("MagicROC Latest (%)" or "MagicROCExCash Latest (%)")
 
-    `min_market_cap` is a pre-filter on the *eligible universe*, not a
-    post-hoc filter on the results — companies below it are excluded before
-    ranks are computed at all, so they can't affect anyone else's rank
-    either (standard Magic Formula practice). A company missing Earnings
-    Yield or the chosen ROC (e.g. non-positive EV or capital base) is
-    likewise excluded — a NaN can't be meaningfully ranked. Requires
-    `universe` to already have `Market Cap (Cr)` (i.e., called after
-    merge_market_data()).
+def magic_formula_inputs(universe: pd.DataFrame, basis: str) -> pd.DataFrame:
+    """The Magic Formula's inputs for every company (index = universe.index).
+
+    EBIT used        = OpEBIT TTM (OP - Dep over the last 4 quarters with
+                       results), else the latest annual OpEBIT. Other income
+                       is left out: it carries one-off gains.
+    Net Debt         = Borr - Cash (latest BS, interim included; minus Invest
+                       too if MAGIC_FORMULA_SUBTRACT_INVEST)
+    EV               = Market Cap + Net Debt   (operating liabilities like
+                       payables are not debt, and cash is credited)
+    Earnings Yield   = EBIT used / EV * 100
+    Capital          = NB + WC, minus Cash for basis="ex_cash" (latest BS)
+    ROC              = EBIT used / Capital * 100, uncapped (a ranking only
+                       uses order, so the Spec 1 cap would just create ties);
+                       undefined for Capital <= 0, which is excluded instead.
+                       `ROC Raw (%)` is the unrounded value the rank reads;
+                       `ROC (%)` is it rounded for display.
+    OI share (%)     = latest annual OI / PBIT * 100, for display only
+
+    `Exclusion` is the first reason a company above the market-cap floor
+    can't be ranked (MAGIC_FORMULA_EXCLUSION_REASONS), or "".
     """
-    mcap = pd.to_numeric(universe["Market Cap (Cr)"], errors="coerce")
-    eligible = universe[mcap > min_market_cap].copy()
+    column = lambda name: _numeric_column_or_nan(universe, name)  # noqa: E731
+    mcap = column("Market Cap (Cr)")
+    ttm, annual = column("OpEBIT TTM (Cr)"), column("OpEBIT Latest (Cr)")
+    ebit = ttm.where(ttm.notna(), annual)
+    basis_text = _text_column_or_blank(universe, "OpEBIT Basis")
+    cash = column("Cash Latest (Cr)")
+    net_debt = column("Borr Latest (Cr)") - cash
+    if MAGIC_FORMULA_SUBTRACT_INVEST:
+        net_debt = net_debt - column("Invest Latest (Cr)")
+    ev = mcap + net_debt
+    capital = column("NB Latest (Cr)") + column("WC Latest (Cr)")
+    if basis == "ex_cash":
+        capital = capital - cash
+    roc = ebit / capital.where(capital > 0) * 100
+    pbit, oi = column("PBIT Latest (Cr)"), column("OI Y1 (Cr)")
+    oi_share = (oi / pbit.where(pbit > 0)) * 100
 
-    ev = pd.to_numeric(eligible["Market Cap (Cr)"], errors="coerce") + pd.to_numeric(
-        eligible["TotalLiabExEquity Latest (Cr)"], errors="coerce"
-    )
-    pbit = pd.to_numeric(eligible["PBIT Latest (Cr)"], errors="coerce")
-    roc = pd.to_numeric(eligible[roc_column], errors="coerce")
+    frame = pd.DataFrame(index=universe.index)
+    frame["EBIT Used (Cr)"] = ebit
+    frame["EBIT Basis"] = basis_text
+    frame["Net Debt (Cr)"] = net_debt
+    frame["EV (Cr)"] = ev
+    frame["Capital (Cr)"] = capital
+    frame["Earnings Yield (%)"] = (ebit / ev.where(ev > 0) * 100).round(2)
+    frame["ROC Raw (%)"] = roc
+    frame["ROC (%)"] = roc.round(2)
+    frame["OI share (%)"] = oi_share.round(1)
 
-    eligible["Earnings Yield (%)"] = (_safe_divide(pbit, ev) * 100).round(2)
-    eligible["ROC (%)"] = roc.round(2)
+    flags = []
+    for r, text, share, p, o in zip(roc, basis_text, oi_share, pbit, oi):
+        parts = []
+        if pd.notna(r) and r > MAGIC_FORMULA_HIGH_ROC_FLAG:
+            parts.append(f"Very small capital base (ROC {r:,.0f}%)")
+        if isinstance(text, str) and text.startswith("Annual"):
+            parts.append("Annual EBIT (no TTM)")
+        # Other income above half of PBIT, or all of it when PBIT itself isn't positive.
+        if (pd.notna(share) and share > MAGIC_FORMULA_OI_FLAG_SHARE) or (pd.notna(p) and p <= 0 and pd.notna(o) and o > 0):
+            parts.append(f"OI > {MAGIC_FORMULA_OI_FLAG_SHARE:.0f}% of PBIT")
+        flags.append("; ".join(parts))
+    frame["Flag"] = flags
 
-    ranked = eligible.dropna(subset=["Earnings Yield (%)", "ROC (%)"]).copy()
+    sector = _text_column_or_blank(universe, "Sector")
+    reason = pd.Series("", index=universe.index, dtype="object")
+    reason[(reason == "") & sector.isin(MAGIC_FORMULA_EXCLUDED_SECTORS)] = MAGIC_FORMULA_EXCLUSION_REASONS[0]
+    reason[(reason == "") & (ebit.isna() | ev.isna() | capital.isna())] = MAGIC_FORMULA_EXCLUSION_REASONS[1]
+    reason[(reason == "") & (ev <= 0)] = MAGIC_FORMULA_EXCLUSION_REASONS[2]
+    reason[(reason == "") & (ebit <= 0)] = MAGIC_FORMULA_EXCLUSION_REASONS[3]
+    reason[(reason == "") & (capital <= 0)] = MAGIC_FORMULA_EXCLUSION_REASONS[4]
+    frame["Exclusion"] = reason
+    return frame
+
+
+def _magic_formula_candidates(universe: pd.DataFrame, basis: str, min_market_cap: float) -> pd.DataFrame:
+    """Companies above the market-cap floor, with their inputs attached."""
+    if basis not in MAGIC_FORMULA_BASES:
+        raise ValueError(f"basis must be one of {list(MAGIC_FORMULA_BASES)}, got {basis!r}")
+    mcap = _numeric_column_or_nan(universe, "Market Cap (Cr)")
+    above = universe[mcap > min_market_cap]
+    return above.join(magic_formula_inputs(above, basis))
+
+
+def magic_formula_ranking(universe: pd.DataFrame, basis: str, min_market_cap: float) -> pd.DataFrame:
+    """Joel Greenblatt's "Magic Formula": rank Earnings Yield and Return on
+    Capital (both descending, average rank for ties), add the two ranks into a
+    Total Rank, then rank that sum ascending (`method="min"`) into the Magic
+    Rank (1 = best). `basis` is "plain" (capital = NB + WC) or "ex_cash"
+    (capital also minus cash); inputs per magic_formula_inputs().
+
+    Eligibility is decided before any rank (so an excluded company can't move
+    anyone else's rank): Market Cap above `min_market_cap`, not in
+    MAGIC_FORMULA_EXCLUDED_SECTORS, EBIT/EV/capital all present, EV > 0,
+    EBIT > 0 and capital > 0. ROC is ranked uncapped. Returns every ranked company sorted by Magic Rank; callers take
+    `.head(10)` for the usual top 10, or look one company up to report its
+    rank. magic_formula_excluded() lists the rest above the floor.
+    """
+    candidates = _magic_formula_candidates(universe, basis, min_market_cap)
+    ranked = candidates[candidates["Exclusion"] == ""].copy()
     ranked["EY Rank"] = ranked["Earnings Yield (%)"].rank(ascending=False)
-    ranked["ROC Rank"] = ranked["ROC (%)"].rank(ascending=False)
+    ranked["ROC Rank"] = ranked["ROC Raw (%)"].rank(ascending=False)
     ranked["Total Rank"] = ranked["EY Rank"] + ranked["ROC Rank"]
     ranked["Magic Rank"] = ranked["Total Rank"].rank(ascending=True, method="min")
-
     return ranked.sort_values("Magic Rank")
+
+
+def magic_formula_excluded(universe: pd.DataFrame, basis: str, min_market_cap: float) -> pd.DataFrame:
+    """Companies above the market-cap floor that weren't ranked, with the reason."""
+    candidates = _magic_formula_candidates(universe, basis, min_market_cap)
+    return candidates[candidates["Exclusion"] != ""]
+
+
+def magic_formula_exclusion_detail(urow: pd.Series, basis: str, min_market_cap: float) -> str:
+    """Why one company has no Magic Rank (for Data Explorer's Filters row)."""
+    mcap = pd.to_numeric(pd.Series([urow.get("Market Cap (Cr)")]), errors="coerce").iloc[0]
+    if pd.isna(mcap):
+        return "not enough data"
+    if mcap <= min_market_cap:
+        return f"Market Cap ₹{mcap:.2f} Cr is not above the floor ₹{min_market_cap:.2f} Cr"
+    inputs = magic_formula_inputs(urow.to_frame().T, basis).iloc[0]
+    reason = inputs["Exclusion"]
+    if reason == MAGIC_FORMULA_EXCLUSION_REASONS[0]:
+        return f"excluded: {urow.get('Sector')} sector (financials, power and utilities aren't ranked)"
+    if reason == MAGIC_FORMULA_EXCLUSION_REASONS[2]:
+        return f"excluded: net cash exceeds market cap (EV ₹{inputs['EV (Cr)']:,.0f} Cr)"
+    if reason == MAGIC_FORMULA_EXCLUSION_REASONS[3]:
+        return f"excluded: operating EBIT ₹{inputs['EBIT Used (Cr)']:,.0f} Cr is not positive"
+    if reason == MAGIC_FORMULA_EXCLUSION_REASONS[4]:
+        formula = "Net Block + Working Capital" + (" − Cash" if basis == "ex_cash" else "")
+        return (
+            f"excluded: capital ({formula}) is ₹{inputs['Capital (Cr)']:,.0f} Cr, not positive, "
+            "so return on capital isn't meaningful"
+        )
+    return "not enough data"
 
 
 def and_tri_state(a: pd.Series, b: pd.Series) -> pd.Series:
@@ -2424,13 +3082,28 @@ def moat_score(passes_by_metric: dict[str, pd.Series]) -> pd.Series:
     return score
 
 
-def failure_detail(values: pd.Series, threshold: float, direction: str, consistency: str) -> str:
+def failure_detail(
+    values: pd.Series, threshold: float, direction: str, consistency: str, short_label: str | None = None
+) -> str:
     """Explain why one company's screen check failed. `values` is that
     company's already-sliced Y1..Y{years} values for the row in question,
     with no missing years (call this only when the verdict is a definite
     False, not NA — a missing year means "not enough data", a different
     message the caller already handles).
+
+    `short_label` (e.g. "ROCE ex-cash") switches to a compact one-phrase form
+    for the Nalanda Funnel's "Failed because" column, e.g. "ROCE ex-cash
+    median 14.0%" or "ROCE ex-cash not above 20% in 3/10 yrs (low 11.2%)".
     """
+    if short_label is not None:
+        if consistency == "median":
+            return f"{short_label} median {values.median():.1f}%"
+        cmp = (lambda v: v > threshold) if direction == "higher" else (lambda v: v < threshold)
+        n_failing = sum(1 for v in values if not cmp(v))
+        word = "above" if direction == "higher" else "below"
+        worst = values.min() if direction == "higher" else values.max()
+        return f"{short_label} not {word} {threshold:g}% in {n_failing}/{len(values)} yrs ({'low' if direction == 'higher' else 'high'} {worst:.1f}%)"
+
     if consistency == "median":
         median = values.median()
         return f"median {median:.2f}% vs threshold {threshold:.2f}%"
@@ -2756,7 +3429,7 @@ def underestimated_funnel(universe: pd.DataFrame, thresholds: dict) -> pd.DataFr
     duplicated across two separate funnel tables.
     """
     gates = underestimated_passes(universe, thresholds)
-    is_financial = universe["Sector"] == "Financial Services"
+    is_financial = universe["Sector"] == FINANCIAL_SECTOR
 
     def remaining_counts(gate_dict: dict, order: list[str], mask: pd.Series) -> dict[str, int]:
         cumulative = None
@@ -2831,7 +3504,7 @@ def underestimated_ranking(universe: pd.DataFrame, thresholds: dict) -> tuple[pd
     # track, so the Sector mask below is what actually keeps e.g. a
     # non-financial company that happens to also clear every financial-track
     # gate out of the Financials table.
-    is_financial = universe["Sector"] == "Financial Services"
+    is_financial = universe["Sector"] == FINANCIAL_SECTOR
 
     mcap = pd.to_numeric(universe["Market Cap (Cr)"], errors="coerce")
     net_ttm = pd.to_numeric(universe["Net TTM (Cr)"], errors="coerce")
@@ -2920,6 +3593,497 @@ def underestimated_ranking(universe: pd.DataFrame, thresholds: dict) -> tuple[pd
     return nonfin_frame, fin_frame
 
 
+# --------------------------------------------------------------------------
+# Nalanda Funnel (SPEC - Nalanda's F risk gates (owners and accounts).md):
+# Pulak Prasad's "avoid big risks" gates first, then the existing ROCE test.
+# --------------------------------------------------------------------------
+
+# Every setting the funnel reads, flat, with its default. Widget keys on the
+# Screens page are f"nalanda_funnel_{key}" and their shadow copies
+# f"nalanda_funnel_{key}_saved" (see overrides.resolve_overrides). The ROCE
+# threshold is the one exception: it's per filter, saved under
+# f"nalanda_funnel_{filter_key}_manual_saved" by render_threshold_controls,
+# and resolved into "roce_threshold".
+NALANDA_FUNNEL_DEFAULTS = {
+    "o1_enabled": True, "o1_government": True, "o1_mnc": True, "o1_diversified": True,
+    "o2_enabled": True, "o2_min_holding": 26.0,
+    "o3_enabled": True, "o3_max_pledge": 5.0,
+    "o4_enabled": True, "o4_max_selling": 5.0,
+    "o5_enabled": True, "o5_use_c6": False, "o5_cutoff": 4, "o5_min_flagged": 2, "o5_years": 3,
+    "d1_enabled": True, "d1_mode": "D/E", "d1_max_de": 30.0, "d1_every_year": False, "d1_every_year_n": 5,
+    "roce_filter": "NalandaFAllYears",
+}
+D1_MODES = ["D/E", "Net cash"]
+# The funnel's Stage 2 choices, in the spec's order; None = risk gates only.
+NALANDA_FUNNEL_ROCE_FILTERS = ["NalandaFAllYears", "NalandaFMedian", "ROCEAllYears", "ROCEMedian", None]
+NALANDA_FUNNEL_NO_ROCE_LABEL = "None (risk gates only)"
+_ROCE_SHORT_LABELS = {"ROCE": "ROCE", "ROCEExCash": "ROCE ex-cash"}
+NALANDA_FUNNEL_SHOW_OPTIONS = [
+    "Final list", "Failed risk gates", "Passed risk gates, failed ROCE", "Not enough data", "All",
+]
+
+
+def _numeric_column_or_nan(universe: pd.DataFrame, name: str) -> pd.Series:
+    if name not in universe.columns:
+        return pd.Series(np.nan, index=universe.index, dtype="float64")
+    return pd.to_numeric(universe[name], errors="coerce")
+
+
+def _text_column_or_blank(universe: pd.DataFrame, name: str) -> pd.Series:
+    """Plain str Series ("" for missing) — safe for ==/isin comparisons."""
+    if name not in universe.columns:
+        return pd.Series("", index=universe.index, dtype=object)
+    return universe[name].map(lambda v: v if isinstance(v, str) else "").astype(object)
+
+
+def _to_tri_state(value):
+    """True/False/pd.NA from a cached flag (bool, "True"/"False" text from a
+    CSV round-trip, 1.0/0.0, or missing)."""
+    if value is True or value is np.True_ or (isinstance(value, str) and value == "True"):
+        return True
+    if value is False or value is np.False_ or (isinstance(value, str) and value == "False"):
+        return False
+    if isinstance(value, (int, float)) and not pd.isna(value):
+        return bool(value)
+    return pd.NA
+
+
+def _tri_state_series(index) -> pd.Series:
+    return pd.Series(pd.NA, index=index, dtype=object)
+
+
+def _is_financial(universe: pd.DataFrame) -> pd.Series:
+    return _text_column_or_blank(universe, "Sector") == FINANCIAL_SECTOR
+
+
+def _gate_unaligned_owner(universe: pd.DataFrame, s: dict) -> tuple[pd.Series, pd.Series]:
+    """O1 (the book's rule): Government, MNC subsidiary, or a diversified
+    company / holdco. pd.NA for a blank or unknown Owner type."""
+    owner = _text_column_or_blank(universe, "Owner type")
+    diversified = _text_column_or_blank(universe, "Diversified / holdco")
+    reasons = {
+        "Government": (owner == "Government") & bool(s["o1_government"]),
+        "MNC subsidiary": (owner == "MNC subsidiary") & bool(s["o1_mnc"]),
+        "Diversified / holdco": (diversified == "Y") & bool(s["o1_diversified"]),
+    }
+    fails = reasons["Government"] | reasons["MNC subsidiary"] | reasons["Diversified / holdco"]
+    known = owner.isin(OWNER_TYPES)
+
+    passes = _tri_state_series(universe.index)
+    passes[known & ~fails] = True
+    passes[fails] = False
+    detail = pd.Series("—", index=universe.index, dtype=object)
+    detail[owner == ""] = "owner type missing"
+    unknown = (owner != "") & ~known
+    detail[unknown] = owner[unknown].map(lambda v: f"unknown owner type '{v}'")
+    detail[fails] = [
+        "; ".join(name for name, mask in reasons.items() if mask.loc[i]) for i in universe.index[fails]
+    ]
+    return passes, detail
+
+
+def _gate_promoter_holding(universe: pd.DataFrame, s: dict) -> tuple[pd.Series, pd.Series]:
+    """O2 (proxy, not from the book): a promoter-run company's promoters must
+    own at least the threshold. Other owner types: not applicable (True)."""
+    threshold = float(s["o2_min_holding"])
+    owner = _text_column_or_blank(universe, "Owner type")
+    holding = _numeric_column_or_nan(universe, "Promoter holding")
+    applies = owner.isin(PROMOTER_OWNER_TYPES)
+    not_applicable = owner.isin(OWNER_TYPES) & ~applies
+
+    passes = _tri_state_series(universe.index)
+    detail = pd.Series("owner type missing or unknown", index=universe.index, dtype=object)
+    passes[not_applicable] = True
+    detail[not_applicable] = "n/a (" + owner[not_applicable] + ")"
+    detail[applies & holding.isna()] = "promoter holding missing"
+    ok = applies & holding.notna() & (holding >= threshold)
+    bad = applies & holding.notna() & (holding < threshold)
+    passes[ok] = True
+    detail[ok] = "—"
+    passes[bad] = False
+    detail[bad] = holding[bad].map(lambda v: f"Promoter holding {v:.1f}% (< {threshold:g}%)")
+    return passes, detail
+
+
+def _promoter_behaviour_gate(
+    universe: pd.DataFrame, value_col: str, ok_fn, fail_text_fn, missing_text: str
+) -> tuple[pd.Series, pd.Series]:
+    """Shared shape of O3/O4: applies only when Promoter holding > 0."""
+    holding = _numeric_column_or_nan(universe, "Promoter holding")
+    value = _numeric_column_or_nan(universe, value_col)
+    passes = _tri_state_series(universe.index)
+    detail = pd.Series("promoter holding missing", index=universe.index, dtype=object)
+    no_promoter = holding.notna() & (holding <= 0)
+    passes[no_promoter] = True
+    detail[no_promoter] = "n/a (no promoter holding)"
+    applies = holding.notna() & (holding > 0)
+    detail[applies & value.isna()] = missing_text
+    meets = ok_fn(value)
+    ok = applies & value.notna() & meets
+    bad = applies & value.notna() & ~meets
+    passes[ok] = True
+    detail[ok] = "—"
+    passes[bad] = False
+    detail[bad] = value[bad].map(fail_text_fn)
+    return passes, detail
+
+
+def _gate_pledging(universe: pd.DataFrame, s: dict) -> tuple[pd.Series, pd.Series]:
+    """O3 (proxy, not from the book): pledged % of promoter holding <= threshold."""
+    threshold = float(s["o3_max_pledge"])
+    return _promoter_behaviour_gate(
+        universe, "Pledged percentage", lambda v: v <= threshold,
+        lambda v: f"Pledge {v:.1f}%", "pledged percentage missing",
+    )
+
+
+def _gate_promoter_selling(universe: pd.DataFrame, s: dict) -> tuple[pd.Series, pd.Series]:
+    """O4 (proxy, not from the book): promoters sold no more than the
+    threshold (percentage points) over about a year."""
+    threshold = float(s["o4_max_selling"])
+    return _promoter_behaviour_gate(
+        universe, "Change in promoter holding", lambda v: v >= -threshold,
+        lambda v: f"Promoter selling {v:+.1f}pp", "change in promoter holding missing",
+    )
+
+
+def cscore_year_scores(universe: pd.DataFrame, use_c6: bool = False) -> pd.DataFrame:
+    """C-score per year, Y1..Y3: how many enabled components (C1-C5, plus
+    C6 if switched on) flag a red flag that year. pd.NA if any enabled
+    component is pd.NA (or the cache predates C-score — click Refresh)."""
+    components = CSCORE_COMPONENTS if use_c6 else CSCORE_COMPONENTS[:5]
+    scores = {}
+    for k in range(1, CSCORE_CACHE_YEARS + 1):
+        flags = pd.DataFrame({
+            c: (universe[f"CScore {c} Y{k}"].map(_to_tri_state).astype(object)
+                if f"CScore {c} Y{k}" in universe.columns else _tri_state_series(universe.index))
+            for c in components
+        }, index=universe.index)
+        any_missing = flags.isna().any(axis=1)
+        count = (flags == True).sum(axis=1).astype("Int64")  # noqa: E712
+        scores[f"C-score Y{k}"] = count.mask(any_missing)
+    return pd.DataFrame(scores, index=universe.index)
+
+
+def cscore_verdict(scores: pd.DataFrame, cutoff: int, min_flagged: int, years: int) -> pd.Series:
+    """O5 verdict from cscore_year_scores(): over the last `years` years,
+    with F flagged years (score >= cutoff) and U unknown years, fail if
+    F >= min_flagged, pass if F + U < min_flagged, otherwise pd.NA."""
+    window = scores.iloc[:, :years]
+    flagged = (window >= cutoff).fillna(False).astype(bool).sum(axis=1)
+    unknown = window.isna().sum(axis=1)
+    passes = _tri_state_series(scores.index)
+    passes[flagged + unknown < min_flagged] = True
+    passes[flagged >= min_flagged] = False
+    return passes
+
+
+def _gate_cscore(universe: pd.DataFrame, s: dict) -> tuple[pd.Series, pd.Series]:
+    """O5: Montier's C-score over several years. Financials: n/a (True)."""
+    use_c6 = bool(s["o5_use_c6"])
+    n_components = 6 if use_c6 else 5
+    cutoff = min(int(s["o5_cutoff"]), n_components)
+    years = max(1, min(int(s["o5_years"]), CSCORE_CACHE_YEARS))
+    min_flagged = max(1, min(int(s["o5_min_flagged"]), years))
+    scores = cscore_year_scores(universe, use_c6)
+    passes = cscore_verdict(scores, cutoff, min_flagged, years)
+
+    def describe(i):
+        parts = ", ".join(
+            f"Y{k} {'?' if pd.isna(scores.loc[i, f'C-score Y{k}']) else int(scores.loc[i, f'C-score Y{k}'])}"
+            for k in range(1, years + 1)
+        )
+        return f"C-score ≥ {cutoff} in {min_flagged}+ of {years} yrs ({parts})"
+
+    detail = pd.Series("—", index=universe.index, dtype=object)
+    detail[passes.isna()] = "C-score: not enough data"
+    failing = passes == False  # noqa: E712
+    detail[failing] = [describe(i) for i in universe.index[failing]]
+    financial = _is_financial(universe)
+    passes[financial] = True
+    detail[financial] = "n/a (financial)"
+    return passes, detail
+
+
+def _gate_debt(universe: pd.DataFrame, s: dict) -> tuple[pd.Series, pd.Series]:
+    """D1 (the book's rule): little or no debt, non-financials only. Fails
+    on NetWorth Y1 <= 0 whatever the debt. "D/E" mode: DebtEquity Latest
+    (%) <= threshold; "Net cash" mode: Borr Y1 <= Cash Latest. The optional
+    every-year check (D/E mode only) also requires D/E <= threshold, and
+    NetWorth > 0, in each of the last N years. Borr is whatever the vendor
+    reports as borrowings (lease liabilities may be included)."""
+    threshold = float(s["d1_max_de"])
+    net_worth = _numeric_column_or_nan(universe, "NetWorth Y1 (Cr)")
+    passes = _tri_state_series(universe.index)
+    detail = pd.Series("debt data missing", index=universe.index, dtype=object)
+
+    if s["d1_mode"] == "Net cash":
+        borr = _numeric_column_or_nan(universe, "Borr Y1 (Cr)")
+        cash = _numeric_column_or_nan(universe, "Cash Latest (Cr)")
+        known = borr.notna() & cash.notna()
+        ok = known & (borr <= cash)
+        bad = known & (borr > cash)
+        passes[ok] = True
+        passes[bad] = False
+        detail[ok] = "—"
+        detail[bad] = [f"Borrowings ₹{borr[i]:,.0f} Cr > cash ₹{cash[i]:,.0f} Cr" for i in universe.index[bad]]
+    else:
+        de = _numeric_column_or_nan(universe, "DebtEquity Latest (%)")
+        ok = de.notna() & (de <= threshold)
+        bad = de.notna() & (de > threshold)
+        passes[ok] = True
+        passes[bad] = False
+        detail[ok] = "—"
+        detail[bad] = de[bad].map(lambda v: f"D/E {v / 100:.2f}x (> {threshold / 100:.2f}x)")
+
+        if s["d1_every_year"]:
+            n = max(1, min(int(s["d1_every_year_n"]), 10))
+            bad_years: dict = {i: [] for i in universe.index}
+            any_missing = pd.Series(False, index=universe.index)
+            for y in range(1, n + 1):
+                nw_y = _numeric_column_or_nan(universe, f"NetWorth Y{y} (Cr)")
+                de_y = _numeric_column_or_nan(universe, f"DebtEquity Y{y} (%)")
+                year_bad = (nw_y.notna() & (nw_y <= 0)) | (de_y.notna() & (de_y > threshold))
+                any_missing |= ~year_bad & (nw_y.isna() | de_y.isna())
+                for i in universe.index[year_bad]:
+                    bad_years[i].append(f"Y{y}")
+            has_bad = pd.Series([bool(bad_years[i]) for i in universe.index], index=universe.index)
+            every = _tri_state_series(universe.index)
+            every[~has_bad & ~any_missing] = True
+            every[has_bad] = False
+            combined = and_tri_state(passes, every)
+            newly_failed = (combined == False) & (passes != False)  # noqa: E712
+            newly_failed = newly_failed.fillna(False).astype(bool)
+            detail[newly_failed] = [
+                f"D/E above {threshold / 100:.2f}x (or net worth ≤ 0) in {', '.join(bad_years[i])}"
+                for i in universe.index[newly_failed]
+            ]
+            detail[combined.isna() & passes.notna()] = "debt data missing in some years"
+            passes = combined
+
+    negative = net_worth.notna() & (net_worth <= 0)
+    passes[negative] = False
+    detail[negative] = "Net worth ≤ 0"
+    financial = _is_financial(universe)
+    passes[financial] = True
+    detail[financial] = "n/a (financial)"
+    return passes, detail
+
+
+# The risk-gate registry. A later gate is one more entry here (plus its
+# defaults above and a control row in render_nalanda_funnel_tab's expander):
+# the AND, the per-gate counts, the table columns and "Failed because" all
+# loop over this list. `evaluate(universe, settings) -> (passes, detail)`
+# returns the tri-state verdict and the per-company detail text together
+# ("—" for a pass, "n/a (...)" for not applicable, otherwise why it failed or
+# what's missing).
+NALANDA_RISK_GATES = [
+    {"key": "O1", "label": "Unaligned owner", "enabled_key": "o1_enabled", "evaluate": _gate_unaligned_owner},
+    {"key": "O2", "label": "Promoter skin in the game", "enabled_key": "o2_enabled", "evaluate": _gate_promoter_holding},
+    {"key": "O3", "label": "Promoter pledging", "enabled_key": "o3_enabled", "evaluate": _gate_pledging},
+    {"key": "O4", "label": "Promoter selling", "enabled_key": "o4_enabled", "evaluate": _gate_promoter_selling},
+    {"key": "O5", "label": "Accounting red flags (C-score)", "enabled_key": "o5_enabled", "evaluate": _gate_cscore},
+    {"key": "D1", "label": "Debt", "enabled_key": "d1_enabled", "evaluate": _gate_debt},
+]
+
+
+def nalanda_gate_column(gate: dict) -> str:
+    """Result-table column name for one gate, e.g. "O1 Unaligned owner"."""
+    return f"{gate['key']} {gate['label']}"
+
+
+def nalanda_funnel_roce_label(filter_key: str | None) -> str:
+    return MOAT_METRIC_CONFIG[filter_key]["label"] if filter_key else NALANDA_FUNNEL_NO_ROCE_LABEL
+
+
+def nalanda_funnel(universe: pd.DataFrame, settings: dict | None = None) -> dict:
+    """Run the Nalanda Funnel: every enabled risk gate (NALANDA_RISK_GATES,
+    AND-ed; a disabled gate is True for everyone), then the chosen ROCE
+    filter (`roce_filter`, a MOAT_METRIC_CONFIG key or None) at this
+    funnel's own `roce_threshold` (that config's default if absent — it
+    never reads the Nalanda's F tab's settings). `universe` should already
+    have Market and ownership data merged (merge_ownership_data()); missing
+    ownership/C-score columns make the gates that need them pd.NA.
+
+    Returns {"gates": {key: (passes, detail)}, "risk", "risk_detail",
+    "roce_filter", "roce_config", "roce_threshold", "roce", "roce_detail",
+    "roce_value", "final", "failed_because", "cscore_scores", "settings"}.
+    `roce` is None when no ROCE filter is chosen (Final == risk gates).
+    """
+    s = {**NALANDA_FUNNEL_DEFAULTS, **(settings or {})}
+    index = universe.index
+
+    gates = {}
+    for gate in NALANDA_RISK_GATES:
+        if s[gate["enabled_key"]]:
+            gates[gate["key"]] = gate["evaluate"](universe, s)
+        else:
+            gates[gate["key"]] = (
+                pd.Series(True, index=index, dtype=object),
+                pd.Series("gate off", index=index, dtype=object),
+            )
+    risk = reduce(and_tri_state, [passes for passes, _ in gates.values()])
+
+    filter_key = s["roce_filter"]
+    roce_config = MOAT_METRIC_CONFIG.get(filter_key) if filter_key else None
+    roce_threshold = None
+    roce = None
+    roce_value = pd.Series(np.nan, index=index, dtype="float64")
+    roce_detail = pd.Series("", index=index, dtype=object)
+    if roce_config is not None:
+        roce_threshold = s.get("roce_threshold")
+        if roce_threshold is None:
+            roce_threshold = roce_config["default"]
+        row = roce_config["row"]
+        cols = [f"{row} Y{y} (%)" for y in range(1, 11)]
+        roce = metric_moat_passes(
+            universe, row, pd.Series(roce_threshold, index=index), roce_config["direction"], roce_config["consistency"]
+        )
+        values = universe[cols].apply(pd.to_numeric, errors="coerce")
+        roce_value = values.median(axis=1) if roce_config["consistency"] == "median" else values.min(axis=1)
+        roce_value = roce_value.where(values.notna().all(axis=1))
+        failing = (roce == False).fillna(False).astype(bool)  # noqa: E712
+        short = _ROCE_SHORT_LABELS.get(row, row)
+        roce_detail[failing] = [
+            failure_detail(values.loc[i], roce_threshold, roce_config["direction"], roce_config["consistency"], short)
+            for i in index[failing]
+        ]
+        final = and_tri_state(risk, roce)
+    else:
+        final = risk.copy()
+
+    risk_detail = pd.Series("", index=index, dtype=object)
+    failed_because = pd.Series("", index=index, dtype=object)
+    for i in index:
+        fails = [detail.loc[i] for passes, detail in gates.values() if passes.loc[i] is False]
+        missing = [key for key, (passes, _) in gates.items() if pd.isna(passes.loc[i])]
+        if fails:
+            risk_detail.loc[i] = "; ".join(fails)
+        elif missing:
+            risk_detail.loc[i] = f"not enough data: {', '.join(missing)}"
+        roce_failed = roce is not None and roce.loc[i] is False
+        roce_missing = roce is not None and pd.isna(roce.loc[i])
+        all_fails = fails + ([roce_detail.loc[i]] if roce_failed else [])
+        if all_fails:
+            failed_because.loc[i] = "; ".join(all_fails)
+        elif missing or roce_missing:
+            failed_because.loc[i] = f"not enough data: {', '.join(missing + (['ROCE'] if roce_missing else []))}"
+
+    return {
+        "gates": gates,
+        "risk": risk,
+        "risk_detail": risk_detail,
+        "roce_filter": filter_key if roce_config is not None else None,
+        "roce_config": roce_config,
+        "roce_threshold": roce_threshold,
+        "roce": roce,
+        "roce_detail": roce_detail,
+        "roce_value": roce_value,
+        "final": final,
+        "failed_because": failed_because,
+        "cscore_scores": cscore_year_scores(universe, bool(s["o5_use_c6"])),
+        "settings": s,
+    }
+
+
+def nalanda_funnel_counts(funnel: dict) -> dict:
+    """The funnel line's numbers: total, passing risk gates, passing both
+    stages, failing risk gates, risk-gate verdict unknown, and per-gate
+    failure counts (a company failing several gates counts under each)."""
+    risk = funnel["risk"]
+    return {
+        "total": int(len(risk)),
+        "risk_pass": int((risk == True).sum()),  # noqa: E712
+        "risk_fail": int((risk == False).sum()),  # noqa: E712
+        "risk_unknown": int(risk.isna().sum()),
+        "final_pass": int((funnel["final"] == True).sum()),  # noqa: E712
+        "final_unknown": int(funnel["final"].isna().sum()),
+        "gate_fails": {key: int((passes == False).sum()) for key, (passes, _) in funnel["gates"].items()},  # noqa: E712
+    }
+
+
+def nalanda_funnel_roce_columns(funnel: dict) -> tuple[str | None, str | None, list[str]]:
+    """(verdict column, summary value column, Y1..Y10 columns) the result
+    table shows for the funnel's chosen ROCE filter — all None/[] with no
+    filter. The summary value is the median for a median filter, the lowest
+    of the 10 years for an every-year filter (the number that decides it)."""
+    config = funnel["roce_config"]
+    if config is None:
+        return None, None, []
+    row = config["row"]
+    value_col = f"{config['label']} – {'median' if config['consistency'] == 'median' else 'lowest year'} (%)"
+    return config["label"], value_col, [f"{row} Y{y} (%)" for y in range(1, 11)]
+
+
+def nalanda_funnel_table(universe: pd.DataFrame, funnel: dict) -> pd.DataFrame:
+    """The Nalanda Funnel tab's result table, one row per company (aligned to
+    `universe.index`): ownership columns, C-score Y1..Y3, one tri-state column
+    per risk gate, "Risk gates passed", the chosen ROCE filter's value(s) and
+    verdict, "Final" and "Failed because"."""
+    table = pd.DataFrame(index=universe.index)
+    for col in ["Symbol", "Industry", *OWNERSHIP_COLUMNS]:
+        table[col] = universe[col] if col in universe.columns else pd.NA
+    table = table.drop(columns=["Diversified / holdco"])
+    for col in funnel["cscore_scores"].columns:
+        table[col] = funnel["cscore_scores"][col]
+    for gate in NALANDA_RISK_GATES:
+        table[nalanda_gate_column(gate)] = funnel["gates"][gate["key"]][0]
+    table["Risk gates passed"] = funnel["risk"]
+    verdict_col, value_col, year_cols = nalanda_funnel_roce_columns(funnel)
+    if verdict_col is not None:
+        table[value_col] = funnel["roce_value"].round(2)
+        for col in year_cols:
+            table[col] = pd.to_numeric(universe[col], errors="coerce")
+        table[verdict_col] = funnel["roce"]
+    table["Final"] = funnel["final"]
+    table["Failed because"] = funnel["failed_because"]
+    return table
+
+
+def nalanda_company_summary(universe: pd.DataFrame, symbol: str, settings: dict | None = None) -> dict | None:
+    """Data Explorer's "Ownership and accounts" row for one company, or None
+    if it isn't in `universe`. Every gate and the ROCE filter are per-company
+    (no peer percentiles), so running nalanda_funnel() on the one row gives
+    exactly the verdict the full-universe run does."""
+    match = universe.loc[universe["Symbol"] == symbol]
+    if match.empty:
+        return None
+    one = match.iloc[[0]]
+    funnel = nalanda_funnel(one, settings)
+    idx = one.index[0]
+    row = one.iloc[0]
+
+    def field(col):
+        return row[col] if col in one.columns else pd.NA
+
+    return {
+        **{col: field(col) for col in OWNERSHIP_COLUMNS},
+        **{col: funnel["cscore_scores"].loc[idx, col] for col in funnel["cscore_scores"].columns},
+        "risk": funnel["risk"].loc[idx],
+        "final": funnel["final"].loc[idx],
+        "failed_because": funnel["failed_because"].loc[idx],
+    }
+
+
+def nalanda_funnel_view_mask(funnel: dict, show: str) -> pd.Series:
+    """Rows for the result table's "Show" radio (NALANDA_FUNNEL_SHOW_OPTIONS)."""
+    risk, final = funnel["risk"], funnel["final"]
+    roce = funnel["roce"] if funnel["roce"] is not None else pd.Series(True, index=risk.index, dtype=object)
+
+    def as_bool(mask):
+        return mask.fillna(False).astype(bool)
+
+    if show == "Final list":
+        return as_bool(final == True)  # noqa: E712
+    if show == "Failed risk gates":
+        return as_bool(risk == False)  # noqa: E712
+    if show == "Passed risk gates, failed ROCE":
+        return as_bool((risk == True) & (roce == False))  # noqa: E712
+    if show == "Not enough data":
+        return final.isna()
+    return pd.Series(True, index=risk.index)
+
+
 # Every screen evaluate_screens_for_company()/portfolio_screen_overlay() report,
 # in emission order — (Filter label, Group). A single source of truth so the
 # "symbol not in cache" branch and the portfolio overlay's column list can't
@@ -2927,6 +4091,7 @@ def underestimated_ranking(universe: pd.DataFrame, thresholds: dict) -> tuple[pd
 SCREEN_LABELS = (
     [("SSGR", "SSGR")]
     + [(cfg["label"], "Moats" if cfg["group"] == "moats" else "Nalanda's F") for cfg in MOAT_METRIC_CONFIG.values()]
+    + [("Nalanda Risk Gates", "Nalanda Funnel"), ("Nalanda Final", "Nalanda Funnel")]
     + [("CCP – Regular ROCE", "CCP"), ("CCP – Nalanda's F", "CCP"), ("Vijay Malik", "Vijay Malik")]
     + [(cfg["label"], "Vijay Malik Pro") for cfg in VIJAY_MALIK_PRO_CHECKS]
     + [("Net-Net – Full Current Assets", "Net-Net"), ("Net-Net – Cash+Inv+Rec", "Net-Net")]
@@ -3034,13 +4199,10 @@ def compute_universe_screens(universe: pd.DataFrame, overrides: dict) -> dict:
     }
 
     magic_formula_overrides = overrides.get("magic_formula", {})
-    min_market_cap = magic_formula_overrides.get("min_market_cap", 5000.0)
+    min_market_cap = magic_formula_overrides.get("min_market_cap", MAGIC_FORMULA_DEFAULT_MIN_MARKET_CAP)
     magic_formula = {"min_market_cap": min_market_cap, "lists": {}}
-    for label, roc_column in [
-        ("Magic Formula – Plain WC", "MagicROC Latest (%)"),
-        ("Magic Formula – Ex Cash", "MagicROCExCash Latest (%)"),
-    ]:
-        magic_formula["lists"][label] = magic_formula_ranking(universe, roc_column, min_market_cap)
+    for label, basis in MAGIC_FORMULA_LISTS.items():
+        magic_formula["lists"][label] = magic_formula_ranking(universe, basis, min_market_cap)
     result["magic_formula"] = magic_formula
 
     relval_overrides = overrides.get("relative_valuation", {})
@@ -3077,7 +4239,7 @@ def compute_universe_screens(universe: pd.DataFrame, overrides: dict) -> dict:
         for check in UNDERESTIMATED_CHECKS + UNDERESTIMATED_FIN_CHECKS
     }
     ue_gates = underestimated_passes(universe, ue_thresholds)
-    ue_is_financial = universe["Sector"] == "Financial Services"
+    ue_is_financial = universe["Sector"] == FINANCIAL_SECTOR
     ue_combined = ue_gates["nonfin_combined"].where(~ue_is_financial, ue_gates["fin_combined"])
     result["underestimated"] = {
         "gates": ue_gates,
@@ -3085,6 +4247,8 @@ def compute_universe_screens(universe: pd.DataFrame, overrides: dict) -> dict:
         "thresholds": ue_thresholds,
         "is_financial": ue_is_financial,
     }
+
+    result["nalanda_funnel"] = nalanda_funnel(universe, overrides.get("nalanda_funnel", {}))
 
     return result
 
@@ -3254,6 +4418,15 @@ def evaluate_screens_for_company(universe: pd.DataFrame, symbol: str, overrides:
         group = "Moats" if config["group"] == "moats" else "Nalanda's F"
         rows.append((config["label"], group, passes, detail))
 
+    funnel = shared["nalanda_funnel"]
+    for label, passes_all, detail_all in [
+        ("Nalanda Risk Gates", funnel["risk"], funnel["risk_detail"]),
+        ("Nalanda Final", funnel["final"], funnel["failed_because"]),
+    ]:
+        passes = passes_all.loc[idx]
+        detail = "—" if passes is True else (detail_all.loc[idx] or "not enough data")
+        rows.append((label, "Nalanda Funnel", passes, detail))
+
     ccp = shared["ccp"]
     growth_passes_all = ccp["growth_passes_all"]
     roce_threshold = ccp["roce_threshold"]
@@ -3393,10 +4566,7 @@ def evaluate_screens_for_company(universe: pd.DataFrame, symbol: str, overrides:
 
     magic_formula = shared["magic_formula"]
     min_market_cap = magic_formula["min_market_cap"]
-    for label, roc_column in [
-        ("Magic Formula – Plain WC", "MagicROC Latest (%)"),
-        ("Magic Formula – Ex Cash", "MagicROCExCash Latest (%)"),
-    ]:
+    for label, basis in MAGIC_FORMULA_LISTS.items():
         ranked = magic_formula["lists"][label]
 
         if idx in ranked.index:
@@ -3412,11 +4582,7 @@ def evaluate_screens_for_company(universe: pd.DataFrame, symbol: str, overrides:
                 )
         else:
             mf_passes = pd.NA
-            mcap_val = pd.to_numeric(pd.Series([urow["Market Cap (Cr)"]]), errors="coerce").iloc[0]
-            if pd.notna(mcap_val) and mcap_val <= min_market_cap:
-                mf_detail = f"Market Cap ₹{mcap_val:.2f} Cr is not above the floor ₹{min_market_cap:.2f} Cr"
-            else:
-                mf_detail = "not enough data"
+            mf_detail = magic_formula_exclusion_detail(urow, basis, min_market_cap)
 
         rows.append((label, "Magic Formula", mf_passes, mf_detail))
 
@@ -3521,6 +4687,9 @@ def portfolio_screen_overlay(
         for key, config in MOAT_METRIC_CONFIG.items():
             _, passes_all = shared["moat"][key]
             row[config["label"]] = passes_all.loc[idx]
+
+        row["Nalanda Risk Gates"] = shared["nalanda_funnel"]["risk"].loc[idx]
+        row["Nalanda Final"] = shared["nalanda_funnel"]["final"].loc[idx]
 
         for label in ["CCP – Regular ROCE", "CCP – Nalanda's F"]:
             combined, _, _ = shared["ccp"]["lists"][label]

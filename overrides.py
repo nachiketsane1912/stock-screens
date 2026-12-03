@@ -15,7 +15,9 @@ default.
 from collections.abc import Mapping
 
 from data_loader import (
+    MAGIC_FORMULA_DEFAULT_MIN_MARKET_CAP,
     MOAT_METRIC_CONFIG,
+    NALANDA_FUNNEL_DEFAULTS,
     UNDERESTIMATED_CHECKS,
     UNDERESTIMATED_FIN_CHECKS,
     VIJAY_MALIK_CHECKS,
@@ -64,7 +66,7 @@ def resolve_overrides(session_state: Mapping, include_underestimated: bool = Fal
         "min_threshold": get("vantage_min_threshold_saved", 0.0),
         "max_threshold": get("vantage_max_threshold_saved", 1.0),
     }
-    overrides["magic_formula"] = {"min_market_cap": get("magic_formula_min_market_cap_saved", 5000.0)}
+    overrides["magic_formula"] = {"min_market_cap": get("magic_formula_min_market_cap_saved", MAGIC_FORMULA_DEFAULT_MIN_MARKET_CAP)}
     overrides["relative_valuation"] = {
         "percentile": get("relval_percentile_saved", 0.25),
         "min_market_cap": get("relval_min_market_cap_saved", 0.0),
@@ -73,9 +75,28 @@ def resolve_overrides(session_state: Mapping, include_underestimated: bool = Fal
         "growing_threshold": get("market_share_growing_threshold_saved", 1.0),
         "declining_threshold": get("market_share_declining_threshold_saved", -1.0),
     }
+    overrides["nalanda_funnel"] = resolve_nalanda_funnel_settings(session_state)
     if include_underestimated:
         overrides["underestimated"] = {
             check["key"]: get(f"underestimated_{check['key']}_saved", check["default"])
             for check in UNDERESTIMATED_CHECKS + UNDERESTIMATED_FIN_CHECKS
         }
     return overrides
+
+
+def resolve_nalanda_funnel_settings(session_state: Mapping) -> dict:
+    """The Nalanda Funnel tab's settings: every NALANDA_FUNNEL_DEFAULTS key
+    from its `nalanda_funnel_{key}_saved` shadow key, plus `roce_threshold`
+    for the chosen ROCE filter — saved per filter by
+    render_threshold_controls(key_prefix="nalanda_funnel_"), so it is
+    independent of the Nalanda's F tab's own slider for the same filter.
+    """
+    get = session_state.get
+    settings = {key: get(f"nalanda_funnel_{key}_saved", default) for key, default in NALANDA_FUNNEL_DEFAULTS.items()}
+    roce_filter = settings["roce_filter"]
+    settings["roce_threshold"] = (
+        get(f"nalanda_funnel_{roce_filter}_manual_saved", int(MOAT_METRIC_CONFIG[roce_filter]["default"]))
+        if roce_filter
+        else None
+    )
+    return settings

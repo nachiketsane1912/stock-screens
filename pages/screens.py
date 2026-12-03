@@ -7,7 +7,12 @@ import streamlit as st
 from charts import render_histogram_chart, render_scatter_chart
 from layout import section
 from data_loader import (
+    D1_MODES,
     MOAT_METRIC_CONFIG,
+    NALANDA_FUNNEL_DEFAULTS,
+    NALANDA_FUNNEL_ROCE_FILTERS,
+    NALANDA_FUNNEL_SHOW_OPTIONS,
+    NALANDA_RISK_GATES,
     QUALITY_METRIC_OPTIONS,
     UNIVERSE_CACHE_FILE,
     VIJAY_MALIK_CHECKS,
@@ -20,9 +25,21 @@ from data_loader import (
     industry_scalar_thresholds,
     load_raw,
     load_universe_cache,
+    MAGIC_FORMULA_BASES,
+    MAGIC_FORMULA_DEFAULT_MIN_MARKET_CAP,
+    MAGIC_FORMULA_EXCLUSION_REASONS,
+    magic_formula_excluded,
     magic_formula_ranking,
     merge_market_data,
+    merge_ownership_data,
     metric_moat_passes,
+    nalanda_funnel,
+    nalanda_funnel_counts,
+    nalanda_funnel_roce_columns,
+    nalanda_funnel_roce_label,
+    nalanda_funnel_table,
+    nalanda_funnel_view_mask,
+    nalanda_gate_column,
     moat_score,
     net_net_passes,
     portfolio_view,
@@ -48,7 +65,7 @@ from history import (
     snapshot_pass_counts,
     snapshot_problem,
 )
-from overrides import resolve_overrides
+from overrides import resolve_nalanda_funnel_settings, resolve_overrides
 from tables import STATUS_GOOD, STATUS_MUTED, style_diverging, style_tri_state, tri_state_column_config
 
 st.title("Screens")
@@ -81,6 +98,8 @@ if os.path.exists(UNIVERSE_CACHE_FILE):
 # fundamentals above, so this is a fresh, uncached merge on every run rather
 # than part of the Refresh-button cache — see merge_market_data()'s docstring.
 universe = merge_market_data(universe, sheets)
+# Ownership columns (Nalanda Funnel) are edited often too — same treatment.
+universe = merge_ownership_data(universe, sheets)
 
 
 def save_snapshot(universe: pd.DataFrame) -> None:
@@ -166,12 +185,15 @@ def drill_through(event, df: pd.DataFrame) -> None:
 
 
 def render_threshold_controls(
-    universe: pd.DataFrame, config_key: str, config: dict, allow_industry: bool = True
+    universe: pd.DataFrame, config_key: str, config: dict, allow_industry: bool = True, key_prefix: str = ""
 ) -> tuple[pd.Series, pd.Series]:
     """One compact widget row for a screen's threshold, inside a "Configure
     thresholds" expander. Returns (thresholds, passes) for use by the ranking
     table and the metric-detail view. `allow_industry=False` drops the
     industry-percentile toggle entirely (Nalanda's F: a manual bar only).
+    `key_prefix` namespaces every widget and `_saved` key, so the same config
+    can have a second, independent control elsewhere (the Nalanda Funnel tab
+    uses "nalanda_funnel_"); the default "" keeps the original keys.
     """
     row = config["row"]
     pctl = int(config["percentile"] * 100)
@@ -181,7 +203,7 @@ def render_threshold_controls(
         use_industry = toggle_col.checkbox(
             f"Industry {pctl}th pctl.",
             value=True,
-            key=f"{config_key}_use_industry",
+            key=f"{key_prefix}{config_key}_use_industry",
             help=(
                 f"Each company is compared to its own Basic Industry's {pctl}th-percentile {config['label']}, "
                 "falling back to the manual value for a Basic Industry with fewer than 5 companies."
@@ -192,7 +214,7 @@ def render_threshold_controls(
             min_value=0,
             max_value=100,
             value=int(config["default"]),
-            key=f"{config_key}_manual",
+            key=f"{key_prefix}{config_key}_manual",
             label_visibility="collapsed",
         )
     else:
@@ -204,7 +226,7 @@ def render_threshold_controls(
             min_value=0,
             max_value=100,
             value=int(config["default"]),
-            key=f"{config_key}_manual",
+            key=f"{key_prefix}{config_key}_manual",
             label_visibility="collapsed",
         )
 
@@ -213,8 +235,8 @@ def render_threshold_controls(
     # Streamlit can reset it back to `value=` on next render. Shadow-copy into a
     # plain, non-widget-bound key (like `jump_to_symbol`) so the Data Explorer
     # page's Filters section can read the *current* setting reliably.
-    st.session_state[f"{config_key}_use_industry_saved"] = use_industry
-    st.session_state[f"{config_key}_manual_saved"] = manual_threshold
+    st.session_state[f"{key_prefix}{config_key}_use_industry_saved"] = use_industry
+    st.session_state[f"{key_prefix}{config_key}_manual_saved"] = manual_threshold
 
     if use_industry:
         thresholds = industry_metric_thresholds(
@@ -857,15 +879,16 @@ def render_magic_formula_tab(universe: pd.DataFrame) -> None:
     """
     st.subheader("Magic Formula")
     st.caption(
-        "Joel Greenblatt's Magic Formula: rank companies by Earnings Yield (PBIT / Enterprise Value) and by "
-        "Return on Capital (PBIT / (Net Block + Working Capital)), add the two ranks into a Total Rank, then "
-        "rank that sum — lower is better. Two lists sharing the same Market Cap floor, differing only in "
-        "whether Working Capital excludes cash."
+        "Joel Greenblatt's Magic Formula: rank companies by Earnings Yield and by Return on Capital, add the two "
+        "ranks into a Total Rank, then rank that sum (lower is better). Earnings Yield = operating EBIT (TTM) ÷ "
+        "(Market Cap + Debt − Cash). Return on Capital = operating EBIT ÷ (Net Block + Working Capital), with or "
+        "without cash; companies whose capital is zero or negative aren't ranked. Other income is excluded; "
+        "financial, power and utility companies are excluded."
     )
 
     mcap_cols = st.columns(2)
     min_market_cap = mcap_cols[0].number_input(
-        "Min Market Cap (₹ Cr)", value=5000.0, step=10.0, key="magic_formula_min_market_cap"
+        "Min Market Cap (₹ Cr)", value=MAGIC_FORMULA_DEFAULT_MIN_MARKET_CAP, step=10.0, key="magic_formula_min_market_cap"
     )
     max_market_cap = mcap_cols[1].number_input(
         "Max Market Cap (₹ Cr, 0 = no max)", value=0.0, step=10.0, key="magic_formula_max_market_cap"
@@ -877,16 +900,12 @@ def render_magic_formula_tab(universe: pd.DataFrame) -> None:
     # the actual screen (every company's Magic Rank is computed from Min alone).
     st.session_state["magic_formula_min_market_cap_saved"] = min_market_cap
 
-    lists = [
-        ("Plain WC", "MagicROC Latest (%)"),
-        ("Ex Cash", "MagicROCExCash Latest (%)"),
-    ]
-    for i, (label, roc_column) in enumerate(lists):
+    for i, (basis, label) in enumerate(MAGIC_FORMULA_BASES.items()):
         if i:
             section(label)
         else:
             st.subheader(label)
-        ranked = magic_formula_ranking(universe, roc_column, min_market_cap)
+        ranked = magic_formula_ranking(universe, basis, min_market_cap)
         st.caption(f"Top 10 of **{len(ranked)}** eligible companies")
 
         display_ranked = ranked
@@ -897,7 +916,10 @@ def render_magic_formula_tab(universe: pd.DataFrame) -> None:
             st.caption(f"Showing top {min(10, len(display_ranked))} of {len(display_ranked)} after the Max Market Cap display filter")
         top10 = display_ranked.head(10)
 
-        display_cols = ["Symbol", "Industry", "Earnings Yield (%)", "ROC (%)", "EY Rank", "ROC Rank", "Total Rank", "Magic Rank"]
+        display_cols = [
+            "Symbol", "Industry", "Earnings Yield (%)", "ROC (%)", "EY Rank", "ROC Rank", "Magic Rank",
+            "EBIT Basis", "OI share (%)", "Flag",
+        ]
         event = st.dataframe(
             top10[display_cols],
             use_container_width=True,
@@ -907,10 +929,30 @@ def render_magic_formula_tab(universe: pd.DataFrame) -> None:
             key=f"magic_formula_{label}_table",
             column_config={
                 "Earnings Yield (%)": st.column_config.NumberColumn(format="%.2f%%"),
-                "ROC (%)": st.column_config.NumberColumn(format="%.2f%%"),
+                "ROC (%)": st.column_config.NumberColumn(format="%,.2f%%"),
+                "OI share (%)": st.column_config.NumberColumn(
+                    format="%.0f%%", help="Latest annual other income as a share of PBIT. Not used in the ranking."
+                ),
             },
         )
         drill_through(event, top10)
+
+        excluded = magic_formula_excluded(universe, basis, min_market_cap)
+        with st.expander(f"Excluded ({len(excluded)} above the Market Cap floor)"):
+            counts = excluded["Exclusion"].value_counts().reindex(MAGIC_FORMULA_EXCLUSION_REASONS).fillna(0).astype(int)
+            st.caption(" · ".join(f"{reason}: {count}" for reason, count in counts.items()))
+            st.dataframe(
+                excluded[["Symbol", "Industry", "Sector", "Market Cap (Cr)", "Exclusion", "EBIT Used (Cr)", "EV (Cr)", "Capital (Cr)"]]
+                .sort_values(["Exclusion", "Market Cap (Cr)"], ascending=[True, False]),
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "Market Cap (Cr)": st.column_config.NumberColumn(format="%,.0f"),
+                    "EBIT Used (Cr)": st.column_config.NumberColumn(format="%,.0f"),
+                    "EV (Cr)": st.column_config.NumberColumn(format="%,.0f"),
+                    "Capital (Cr)": st.column_config.NumberColumn(format="%,.0f"),
+                },
+            )
 
 
 def render_relative_valuation_tab(universe: pd.DataFrame) -> None:
@@ -1268,6 +1310,246 @@ def render_insights_tab(universe: pd.DataFrame, sheets: dict) -> None:
     render_histogram_chart(score_series, markers=markers)
 
 
+def _funnel_setting(key: str):
+    """The Nalanda Funnel's current value for one NALANDA_FUNNEL_DEFAULTS key
+    (its `_saved` shadow copy, else the default) — used as each widget's
+    starting value, so a setting survives a trip to another page."""
+    return st.session_state.get(f"nalanda_funnel_{key}_saved", NALANDA_FUNNEL_DEFAULTS[key])
+
+
+def _save_funnel_setting(key: str, value) -> None:
+    st.session_state[f"nalanda_funnel_{key}_saved"] = value
+
+
+def _funnel_controls_o1(col) -> None:
+    c1, c2, c3 = col.columns(3)
+    for widget_col, key, label in [
+        (c1, "o1_government", "Government-owned"),
+        (c2, "o1_mnc", "MNC subsidiary"),
+        (c3, "o1_diversified", "Diversified / holdco"),
+    ]:
+        _save_funnel_setting(
+            key, widget_col.checkbox(label, value=bool(_funnel_setting(key)), key=f"nalanda_funnel_{key}")
+        )
+
+
+def _funnel_controls_o2(col) -> None:
+    _save_funnel_setting("o2_min_holding", col.number_input(
+        "Min promoter holding (%)", min_value=0.0, max_value=100.0, step=1.0,
+        value=float(_funnel_setting("o2_min_holding")), key="nalanda_funnel_o2_min_holding",
+        help="Proxy, not from the book. Applies to Indian promoters and non-MNC foreign promoters only; "
+        "every other owner type passes (n/a).",
+    ))
+
+
+def _funnel_controls_o3(col) -> None:
+    _save_funnel_setting("o3_max_pledge", col.number_input(
+        "Max pledged (% of promoter holding)", min_value=0.0, max_value=100.0, step=1.0,
+        value=float(_funnel_setting("o3_max_pledge")), key="nalanda_funnel_o3_max_pledge",
+        help="Proxy, not from the book. Companies with no promoter holding pass (n/a).",
+    ))
+
+
+def _funnel_controls_o4(col) -> None:
+    _save_funnel_setting("o4_max_selling", col.number_input(
+        "Max promoter selling (pp, about a year)", min_value=0.0, max_value=100.0, step=0.5,
+        value=float(_funnel_setting("o4_max_selling")), key="nalanda_funnel_o4_max_selling",
+        help="Proxy, not from the book. Fails if the change in promoter holding is below minus this. "
+        "Companies with no promoter holding pass (n/a).",
+    ))
+
+
+def _funnel_controls_o5(col) -> None:
+    c1, c2, c3, c4 = col.columns(4)
+    use_c6 = c1.checkbox(
+        "Include C6 (asset growth)", value=bool(_funnel_setting("o5_use_c6")), key="nalanda_funnel_o5_use_c6",
+        help="Off by default: rapid asset growth penalises exactly the compounders this screen looks for.",
+    )
+    n_components = 6 if use_c6 else 5
+    # Keyed by the component count, so toggling C6 resets the cut-off to its
+    # own default (4 of 5, or 5 of 6) instead of carrying the old value over.
+    cutoff = c2.slider(
+        "Flag a year at score ≥", min_value=1, max_value=n_components, value=n_components - 1,
+        key=f"nalanda_funnel_o5_cutoff_{n_components}",
+    )
+    years = c3.slider("Years checked (N)", min_value=1, max_value=3, value=int(_funnel_setting("o5_years")),
+                      key="nalanda_funnel_o5_years")
+    if years > 1:
+        min_flagged = c4.slider(
+            "Fail if flagged years ≥ (M)", min_value=1, max_value=years,
+            value=min(int(_funnel_setting("o5_min_flagged")), years), key="nalanda_funnel_o5_min_flagged",
+        )
+    else:
+        min_flagged = 1
+        c4.caption("Fails if that one year is flagged (M = 1).")
+    _save_funnel_setting("o5_use_c6", use_c6)
+    _save_funnel_setting("o5_cutoff", cutoff)
+    _save_funnel_setting("o5_years", years)
+    _save_funnel_setting("o5_min_flagged", min_flagged)
+
+
+def _funnel_controls_d1(col) -> None:
+    c1, c2, c3, c4 = col.columns(4)
+    mode = c1.radio(
+        "Test", D1_MODES, index=D1_MODES.index(_funnel_setting("d1_mode")), horizontal=True,
+        key="nalanda_funnel_d1_mode",
+        help="D/E: borrowings / net worth at or below the cap. Net cash: borrowings at or below cash. "
+        "Borrowings are whatever the data vendor reports, so lease liabilities may be included. "
+        "Financials pass (n/a); a negative net worth always fails.",
+    )
+    max_de = c2.number_input(
+        "Max D/E (%)", min_value=0.0, max_value=500.0, step=5.0, value=float(_funnel_setting("d1_max_de")),
+        key="nalanda_funnel_d1_max_de", help="30% = 0.3x, the highest debt/equity among Nalanda's holdings.",
+        disabled=mode != "D/E",
+    )
+    every_year = c3.checkbox(
+        "Every year", value=bool(_funnel_setting("d1_every_year")), key="nalanda_funnel_d1_every_year",
+        disabled=mode != "D/E", help="D/E mode only: the cap (and a positive net worth) must hold in each of the last N years.",
+    )
+    every_year_n = c4.slider(
+        "Last N years", min_value=2, max_value=10, value=int(_funnel_setting("d1_every_year_n")),
+        key="nalanda_funnel_d1_every_year_n", disabled=mode != "D/E" or not every_year,
+    )
+    _save_funnel_setting("d1_mode", mode)
+    _save_funnel_setting("d1_max_de", max_de)
+    _save_funnel_setting("d1_every_year", every_year)
+    _save_funnel_setting("d1_every_year_n", every_year_n)
+
+
+# One control row per NALANDA_RISK_GATES entry; a new gate adds one here.
+FUNNEL_GATE_CONTROLS = {
+    "O1": _funnel_controls_o1,
+    "O2": _funnel_controls_o2,
+    "O3": _funnel_controls_o3,
+    "O4": _funnel_controls_o4,
+    "O5": _funnel_controls_o5,
+    "D1": _funnel_controls_d1,
+}
+
+
+def render_nalanda_funnel_tab(universe: pd.DataFrame) -> None:
+    """Nalanda Funnel tab (SPEC - Nalanda's F risk gates (owners and
+    accounts).md): Pulak Prasad's "avoid big risks" gates first, then a ROCE
+    quality filter, as one funnel and one result table. Every verdict comes
+    from data_loader.nalanda_funnel(), fed by the same `_saved` settings
+    resolve_overrides() hands Data Explorer, Portfolio and the snapshot — so
+    this tab and those pages can never disagree. Its ROCE slider has its own
+    keys (prefix "nalanda_funnel_"), independent of the Nalanda's F tab.
+    """
+    st.subheader("Nalanda Funnel")
+    st.caption(
+        "Pulak Prasad (Nalanda Capital), *What I Learned About Investing from Darwin*: avoid big risks first, "
+        "then require quality. Every enabled gate must pass, then the ROCE filter. Both stages are plain AND "
+        "filters, so the order only changes how the counts read, not who survives."
+    )
+
+    st.markdown("**Stage 1: Avoid big risks**")
+    st.caption(
+        "Chapter 1, \"Don't align with unaligned owners\", names three: government-owned businesses, listed "
+        "subsidiaries of global giants (MNCs) and conglomerates (O1). The debt rule (D1) is also the book's. "
+        "O2–O4 (promoter holding, pledging, selling) and O5 (Montier's C-score) are proxies for \"crooks\", "
+        "not from the book. Ownership data comes from the Industry sheet's ownership columns."
+    )
+    with st.expander("Configure risk gates"):
+        for gate in NALANDA_RISK_GATES:
+            label_col, controls_col = st.columns([2, 5])
+            enabled_key = gate["enabled_key"]
+            enabled = label_col.checkbox(
+                f"**{gate['key']}** {gate['label']}", value=bool(_funnel_setting(enabled_key)),
+                key=f"nalanda_funnel_{enabled_key}",
+            )
+            _save_funnel_setting(enabled_key, enabled)
+            FUNNEL_GATE_CONTROLS[gate["key"]](controls_col)
+            if not enabled:
+                controls_col.caption("Gate off: every company passes it.")
+
+    st.markdown("**Stage 2: Quality (ROCE)**")
+    current_filter = _funnel_setting("roce_filter")
+    # Options are positions, not the filter keys themselves: the last choice
+    # is None ("risk gates only"), which a selectbox would read as "nothing
+    # selected".
+    filter_position = st.selectbox(
+        "ROCE filter",
+        range(len(NALANDA_FUNNEL_ROCE_FILTERS)),
+        index=NALANDA_FUNNEL_ROCE_FILTERS.index(current_filter) if current_filter in NALANDA_FUNNEL_ROCE_FILTERS else 0,
+        format_func=lambda i: nalanda_funnel_roce_label(NALANDA_FUNNEL_ROCE_FILTERS[i]),
+        key="nalanda_funnel_roce_filter",
+        help="The same four filters as the Nalanda's F tab, with their own threshold here.",
+    )
+    roce_filter = NALANDA_FUNNEL_ROCE_FILTERS[filter_position]
+    _save_funnel_setting("roce_filter", roce_filter)
+    if roce_filter:
+        render_threshold_controls(
+            universe, roce_filter, MOAT_METRIC_CONFIG[roce_filter], allow_industry=False, key_prefix="nalanda_funnel_"
+        )
+
+    funnel = nalanda_funnel(universe, resolve_nalanda_funnel_settings(st.session_state))
+    counts = nalanda_funnel_counts(funnel)
+
+    line = f"**{counts['total']:,}** companies → **{counts['risk_pass']:,}** pass risk gates"
+    if funnel["roce_config"] is not None:
+        line += (
+            f" → **{counts['final_pass']:,}** also pass {funnel['roce_config']['label']} "
+            f"> {funnel['roce_threshold']:g}%"
+        )
+    st.markdown(line)
+    gate_counts = " · ".join(f"{key} {n:,}" for key, n in counts["gate_fails"].items())
+    st.caption(
+        f"Failing each gate: {gate_counts} · not enough data {counts['risk_unknown']:,}. "
+        "A company failing several gates counts under each."
+    )
+
+    show_col, search_col = st.columns([3, 2])
+    saved_show = st.session_state.get("nalanda_funnel_show_saved", NALANDA_FUNNEL_SHOW_OPTIONS[0])
+    show = show_col.radio(
+        "Show", NALANDA_FUNNEL_SHOW_OPTIONS, index=NALANDA_FUNNEL_SHOW_OPTIONS.index(saved_show), horizontal=True,
+        key="nalanda_funnel_show",
+    )
+    st.session_state["nalanda_funnel_show_saved"] = show
+    search = search_col.text_input("Search by symbol or industry", key="nalanda_funnel_search")
+
+    table = nalanda_funnel_table(universe, funnel)
+    table = table[nalanda_funnel_view_mask(funnel, show)]
+    if search:
+        mask = table["Symbol"].str.contains(search, case=False, na=False) | table["Industry"].str.contains(
+            search, case=False, na=False
+        )
+        table = table[mask]
+    verdict_col, value_col, year_cols = nalanda_funnel_roce_columns(funnel)
+    if show == "Final list" and value_col is not None:
+        table = table.sort_values(value_col, ascending=False, na_position="last")
+    else:
+        table = table.sort_values("Symbol")
+    table = table.reset_index(drop=True)
+    st.caption(f"{len(table):,} companies shown. Click a row to open it in the Data Explorer.")
+
+    tri_state_cols = [nalanda_gate_column(g) for g in NALANDA_RISK_GATES] + ["Risk gates passed", "Final"]
+    if verdict_col is not None:
+        tri_state_cols.insert(-1, verdict_col)
+    percent_cols = ["Promoter holding", "Pledged percentage"] + ([value_col] if value_col else []) + year_cols
+    column_config = {c: st.column_config.NumberColumn(format="%.2f%%") for c in percent_cols}
+    column_config["Change in promoter holding"] = st.column_config.NumberColumn(format="%+.2f pp")
+    column_config.update(tri_state_column_config(tri_state_cols))
+    # Styler's per-cell callbacks are fine for a few hundred rows; for the
+    # full universe ("All") show the same labels without the colors.
+    if len(table) <= 1000:
+        shown = style_tri_state(table, tri_state_cols)
+    else:
+        shown = table.copy()
+        for c in tri_state_cols:
+            shown[c] = shown[c].map(lambda v: "✓ Pass" if v is True else ("✗ Fail" if v is False else "—"))
+    event = st.dataframe(
+        shown,
+        use_container_width=True,
+        hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
+        key="nalanda_funnel_table",
+        column_config=column_config,
+    )
+    drill_through(event, table)
+
+
 moats_configs = {k: v for k, v in MOAT_METRIC_CONFIG.items() if v["group"] == "moats"}
 nalanda_configs = {k: v for k, v in MOAT_METRIC_CONFIG.items() if v["group"] == "nalanda"}
 
@@ -1275,6 +1557,7 @@ nalanda_configs = {k: v for k, v in MOAT_METRIC_CONFIG.items() if v["group"] == 
     tab_ssgr,
     tab_moats,
     tab_nalanda,
+    tab_nalanda_funnel,
     tab_ccp,
     tab_vijay_malik,
     tab_vijay_malik_pro,
@@ -1287,7 +1570,7 @@ nalanda_configs = {k: v for k, v in MOAT_METRIC_CONFIG.items() if v["group"] == 
     tab_insights,
 ) = st.tabs(
     [
-        "SSGR", "Moats", "Nalanda's F", "CCP", "Vijay Malik", "Vijay Malik Pro", "Net-Net", "Vantage",
+        "SSGR", "Moats", "Nalanda's F", "Nalanda Funnel", "CCP", "Vijay Malik", "Vijay Malik Pro", "Net-Net", "Vantage",
         "Magic Formula", "Relative Valuation", "Market Share", "Underestimated", "Insights",
     ]
 )
@@ -1327,6 +1610,9 @@ with tab_nalanda:
         "Four independent filters, not a combined score — all four measure the same underlying idea.",
         nalanda_configs,
     )
+
+with tab_nalanda_funnel:
+    render_nalanda_funnel_tab(universe)
 
 with tab_ccp:
     render_ccp_tab(universe)

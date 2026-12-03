@@ -1,11 +1,19 @@
 import json
+from datetime import date
 import os
 
 import pandas as pd
 import streamlit as st
 
 from charts import render_trend_chart
-from data_loader import UNIVERSE_CACHE_FILE, RAW_FILE, load_raw, load_universe_cache, merge_market_data
+from data_loader import (
+    UNIVERSE_CACHE_FILE,
+    RAW_FILE,
+    load_raw,
+    load_universe_cache,
+    merge_market_data,
+    merge_ownership_data,
+)
 from history import (
     HORIZON_TOLERANCE_DAYS,
     HORIZONS,
@@ -16,6 +24,7 @@ from history import (
     list_mask,
     list_snapshots,
     load_snapshot,
+    magic_formula_version_note,
     measure_list,
     resolve_end_point,
     summarize_track_record,
@@ -134,6 +143,22 @@ st.dataframe(
         "Avg Picks": st.column_config.NumberColumn(format="%.1f"),
     },
 )
+
+
+def _end_meta(start: date) -> dict | None:
+    """The end point's meta for a start snapshot (None = live or no end point)."""
+    end_point = resolve_end_point(start, snapshot_dates, horizon)
+    return None if end_point in (None, "live") else snapshots[end_point][1]
+
+
+magic_notes = {
+    magic_formula_version_note(snapshots[start][1], _end_meta(start))
+    for start in start_dates
+    if resolve_end_point(start, snapshot_dates, horizon) is not None
+}
+magic_notes.discard(None)
+if magic_notes:
+    st.caption(f"Magic Formula lists: {next(iter(magic_notes))}")
 st.caption(
     "Average, benchmark and excess return are the mean of each snapshot's equal-weighted figure (as if the list "
     "were bought fresh at every snapshot). Median and hit rate (share of picks with a positive return) pool every "
@@ -169,7 +194,8 @@ def todays_snapshot(overrides_json: str, cache_mtime: float, raw_mtime: float) -
     universe = load_universe_cache()
     if universe is None:
         return pd.DataFrame()
-    universe = merge_market_data(universe, load_raw())
+    sheets_now = load_raw()
+    universe = merge_ownership_data(merge_market_data(universe, sheets_now), sheets_now)
     frame, _ = build_screen_snapshot(universe, json.loads(overrides_json), raw_modified="", git_commit="")
     return frame
 
@@ -188,6 +214,10 @@ if sheets is not None:
 picks["Still passing today"] = still_passing
 
 end_label = "today (live)" if end == "live" else f"{end:%d %b %Y}"
+if chosen_def.get("floor") == "magic_formula":
+    pick_note = magic_formula_version_note(start_meta, None if end == "live" else snapshots[end][1])
+    if pick_note:
+        st.caption(pick_note)
 st.caption(
     f"**{chosen_list}**, {chosen_start:%d %b %Y} → {end_label}: {stats['Picks']} picks, "
     f"{stats['Missing at end']} missing at end. Click a row to open it in the Data Explorer."

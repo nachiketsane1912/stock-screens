@@ -6,7 +6,6 @@ from tables import STATUS_CRITICAL, STATUS_GOOD, STATUS_MUTED
 
 CHART_HEIGHT = 280
 SERIES_COLOR_SCHEME = "set2"
-SEQUENTIAL_COLOR_SCHEME = "blues"
 HIGHLIGHT_COLOR = "#f5a623"
 BASE_COLOR = "#4c78a8"
 
@@ -259,72 +258,247 @@ def render_frontier_chart(frontier: pd.DataFrame, holdings_points: pd.DataFrame,
     st.altair_chart(chart, use_container_width=True)
 
 
-def render_heatmap_chart(
-    frame: pd.DataFrame,
-    x_field: str,
-    y_field: str,
-    color_field: str,
-    y_order: list[str] | None = None,
-    tooltip_fields: list[str] | None = None,
-) -> None:
-    """Category x metric heatmap — a single sequential hue (light->dark) over
-    an already 0-1-normalized `color_field`, so differently-scaled and
-    differently-directioned metrics can share one color scale meaningfully
-    (see industry_metric_heatmap_frame, which does that normalization).
-    Never pass a raw mixed-unit value as `color_field` directly — the
-    tooltip is where the real value belongs.
-    """
-    if frame.dropna(subset=[color_field]).empty:
+CATEGORY_ROW_HEIGHT = 22  # px per drawn row (heatmap, range chart)
+CATEGORY_AXIS_ALLOWANCE = 70  # px for the axes/legend around the rows
+CATEGORY_LABEL_LIMIT = 260  # px before a long group name is cut with "…"
+MANY_ROWS_WARNING = 120
+
+# Heatmap: worse -> middle -> better. If red/green proves hard to read, swap in
+# HEATMAP_ALT_RANGE (blue-orange) here.
+HEATMAP_NEUTRAL = "#e8e6e1"
+HEATMAP_RANGE = [STATUS_CRITICAL, HEATMAP_NEUTRAL, STATUS_GOOD]
+HEATMAP_ALT_RANGE = ["#e66101", HEATMAP_NEUTRAL, "#5e3c99"]
+HEATMAP_STATUS_FILL = "#f1f0ec"  # n/a and few cells
+TEXT_DARK = "#2b2b2b"
+TEXT_LIGHT = "#ffffff"
+
+
+def _category_height(n_rows: int) -> int:
+    """Chart height for `n_rows` drawn category rows: a fixed 22 px per row
+    plus room for the axes. No upper cap — the Rows/Sector controls keep the
+    count sensible, and a cap is what made Altair drop every other label."""
+    if n_rows > MANY_ROWS_WARNING:
+        st.caption(
+            f"{n_rows} rows drawn. Use the Rows or Sector controls above to narrow this down."
+        )
+    return CATEGORY_ROW_HEIGHT * max(n_rows, 1) + CATEGORY_AXIS_ALLOWANCE
+
+
+def _category_axis(order: list[str], level_name: str, field: str = "Industry") -> alt.Y:
+    """Y encoding for one row per group, in exactly `order` (gap rows included,
+    so they get their own band even with no data). Every row is labelled;
+    names longer than CATEGORY_LABEL_LIMIT are cut with "…" (the tooltip has
+    the full name). The axis title is the classification level."""
+    return alt.Y(
+        f"{field}:N",
+        sort=order,
+        scale=alt.Scale(domain=order),
+        title=level_name,
+        axis=alt.Axis(labelOverlap=False, labelLimit=CATEGORY_LABEL_LIMIT, labelPadding=6),
+    )
+
+
+def _wrapped_label_expr(labels: list[str], width: int = 13) -> str:
+    """A Vega labelExpr that breaks each of `labels` onto two lines when
+    longer than `width` characters (Vega-Lite never wraps axis labels by
+    itself)."""
+    import json
+    import textwrap
+
+    expr = "datum.label"
+    for label in labels:
+        lines = textwrap.wrap(label, width=width, break_long_words=False)
+        if len(lines) > 1:
+            expr = f"datum.label == {json.dumps(label)} ? {json.dumps(lines)} : ({expr})"
+    return expr
+
+
+def render_heatmap_chart(frame: pd.DataFrame, order: list[str], x_order: list[str], level_name: str) -> None:
+    """Group x metric heatmap from industry_metric_heatmap_frame. `order` is
+    the y order to draw (already sorted and Rows-limited, with any gap row
+    label included — it gets an empty band); `x_order` the metric column
+    order. Colour is the column's percentile rank (`Normalized`, 0 = worst,
+    1 = best) on a red-grey-green diverging scale; "n/a"/"few" cells are light
+    grey. Every cell shows its median as text (white on a dark background)."""
+    drawn = frame[frame["Industry"].isin(order)]
+    if drawn.empty:
         st.caption("Not enough data")
         return
 
-    y_kwargs = {"title": None}
-    if y_order is not None:
-        y_kwargs["sort"] = y_order
-    height = min(900, max(CHART_HEIGHT, 20 * frame[y_field].nunique()))
-
-    chart = (
-        alt.Chart(frame)
-        .mark_rect()
-        .encode(
-            x=alt.X(f"{x_field}:N", title=None),
-            y=alt.Y(f"{y_field}:N", **y_kwargs),
-            color=alt.Color(f"{color_field}:Q", title=None, scale=alt.Scale(scheme=SEQUENTIAL_COLOR_SCHEME)),
-            tooltip=tooltip_fields or [y_field, x_field, color_field],
-        )
-        .properties(height=height)
+    height = _category_height(len(order))
+    y = _category_axis(order, level_name)
+    x = alt.X(
+        "Metric:N",
+        sort=x_order,
+        scale=alt.Scale(domain=x_order),
+        title=None,
+        axis=alt.Axis(
+            orient="top",
+            labelAngle=0,
+            labelOverlap=False,
+            labelBaseline="bottom",
+            labelLineHeight=12,
+            labelFontSize=10,
+            labelLimit=0,
+            labelExpr=_wrapped_label_expr(x_order, width=12),
+            # A wrapped label draws its second line below the first, so lift
+            # the first line by one line height to keep both clear of the cells.
+            labelPadding=16,
+        ),
     )
+    tooltip = [
+        alt.Tooltip("Industry:N", title=level_name),
+        alt.Tooltip("Metric:N"),
+        alt.Tooltip("Label:N", title="Median"),
+        alt.Tooltip("Note:N", title="Rank"),
+        alt.Tooltip("Count:Q", title="Companies used"),
+        alt.Tooltip("Universe Label:N", title="All companies (median)"),
+    ]
+    base = alt.Chart(drawn).encode(x=x, y=y, tooltip=tooltip)
+
+    ok_cells = base.transform_filter(alt.datum.Status == "ok").mark_rect(stroke="white", strokeWidth=1).encode(
+        color=alt.Color(
+            "Normalized:Q",
+            scale=alt.Scale(domain=[0, 0.5, 1], range=HEATMAP_RANGE),
+            legend=alt.Legend(
+                title=None,
+                orient="bottom",
+                values=[0, 0.5, 1],
+                labelExpr="datum.value == 0 ? 'Worse' : datum.value == 1 ? 'Better' : 'Middle'",
+                gradientLength=180,
+            ),
+        )
+    )
+    other_cells = base.transform_filter(alt.datum.Status != "ok").mark_rect(
+        stroke="white", strokeWidth=1, color=HEATMAP_STATUS_FILL
+    )
+    text = base.mark_text(fontSize=11).encode(
+        text="Label:N",
+        color=alt.condition(
+            (alt.datum.Status == "ok") & ((alt.datum.Normalized < 0.18) | (alt.datum.Normalized > 0.82)),
+            alt.value(TEXT_LIGHT),
+            alt.value(TEXT_DARK),
+        ),
+    )
+    chart = alt.layer(ok_cells, other_cells, text).properties(height=height)
     st.altair_chart(chart, use_container_width=True)
 
 
-def render_boxplot_chart(
-    frame: pd.DataFrame, category_field: str, value_field: str, category_order: list[str] | None = None
+def render_range_chart(
+    summary: pd.DataFrame,
+    edge_counts: pd.DataFrame,
+    domain: tuple[float, float],
+    reference_value: float,
+    order: list[str],
+    show_dots: pd.DataFrame | None = None,
+    level_name: str = "Industry",
 ) -> None:
-    """Box plot (median, IQR box, 1.5xIQR whiskers, outlier points) of
-    `value_field` grouped by `category_field` — shows a distribution's
-    *spread* (how convergent/divergent it is), not just its center, which
-    neither a heatmap's single aggregated cell nor a bar chart's single bar
-    can. Takes the raw per-row values (one row per company); Vega-Lite's
-    composite boxplot mark computes the quartiles itself.
-    """
-    if frame.dropna(subset=[value_field]).empty:
+    """One row per group: a thin P10-P90 line, a thick P25-P75 bar, a dot at
+    the median, and a vertical reference line at the all-company median.
+    Marks are clipped to `domain`; a P10/P90 line running past an edge ends in
+    a small arrowhead there, and `edge_counts` (from data_loader.edge_counts)
+    adds "2 ◂" / "3 ▸" texts for companies beyond each edge. `order` is the y
+    order to draw (gap row labels included). `show_dots`, if given, is the
+    per-company frame (Symbol/Industry/Value) to add as faint jittered dots."""
+    drawn = summary[summary["Industry"].isin(order)].copy()
+    if drawn.empty:
         st.caption("Not enough data")
         return
 
-    y_kwargs = {"title": None}
-    if category_order is not None:
-        y_kwargs["sort"] = category_order
-    height = min(900, max(CHART_HEIGHT, 20 * frame[category_field].nunique()))
+    lo, hi = domain
+    height = _category_height(len(order))
+    y = _category_axis(order, level_name)
+    x_scale = alt.Scale(domain=[lo, hi], nice=False, zero=False)
+    x_axis = alt.Axis(title=None, labelExpr="datum.value + '%'", grid=True)
 
-    chart = (
-        alt.Chart(frame)
-        .mark_boxplot(size=10, color=BASE_COLOR)
-        .encode(
-            x=alt.X(f"{value_field}:Q", scale=alt.Scale(zero=False)),
-            y=alt.Y(f"{category_field}:N", **y_kwargs),
+    for col in ["P10", "P25", "Median", "P75", "P90", "IQR"]:
+        drawn[f"{col} text"] = drawn[col].map(lambda v: f"{v:.1f}%")
+    drawn["Lowest text"] = drawn["Lowest"] + " (" + drawn["Lowest Value"].map(lambda v: f"{v:.1f}%") + ")"
+    drawn["Highest text"] = drawn["Highest"] + " (" + drawn["Highest Value"].map(lambda v: f"{v:.1f}%") + ")"
+    tooltip = [
+        alt.Tooltip("Industry:N", title=level_name),
+        alt.Tooltip("Count:Q", title="Companies"),
+        alt.Tooltip("P10 text:N", title="P10"),
+        alt.Tooltip("P25 text:N", title="P25"),
+        alt.Tooltip("Median text:N", title="Median"),
+        alt.Tooltip("P75 text:N", title="P75"),
+        alt.Tooltip("P90 text:N", title="P90"),
+        alt.Tooltip("IQR text:N", title="IQR"),
+        alt.Tooltip("Lowest text:N", title="Lowest"),
+        alt.Tooltip("Highest text:N", title="Highest"),
+    ]
+    base = alt.Chart(drawn).encode(y=y, tooltip=tooltip)
+
+    layers = [
+        base.mark_rule(color=BASE_COLOR, strokeWidth=1.5, opacity=0.7, clip=True).encode(
+            x=alt.X("P10:Q", scale=x_scale, axis=x_axis), x2="P90:Q"
+        ),
+        base.mark_bar(color=BASE_COLOR, height=10, cornerRadius=2, clip=True).encode(
+            x=alt.X("P25:Q", scale=x_scale), x2="P75:Q"
+        ),
+        base.mark_point(filled=True, size=55, color=HIGHLIGHT_COLOR, stroke="white", strokeWidth=1, clip=True).encode(
+            x=alt.X("Median:Q", scale=x_scale)
+        ),
+    ]
+
+    left_arrows = drawn[drawn["P10"] < lo].assign(Edge=lo)
+    right_arrows = drawn[drawn["P90"] > hi].assign(Edge=hi)
+    for arrows, shape in [(left_arrows, "triangle-left"), (right_arrows, "triangle-right")]:
+        if not arrows.empty:
+            layers.append(
+                alt.Chart(arrows).mark_point(shape=shape, filled=True, size=40, color=BASE_COLOR).encode(
+                    x=alt.X("Edge:Q", scale=x_scale), y=y, tooltip=tooltip
+                )
+            )
+
+    if show_dots is not None and not show_dots.empty:
+        dots = show_dots[
+            show_dots["Industry"].isin(order) & (show_dots["Value"] >= lo) & (show_dots["Value"] <= hi)
+        ]
+        if not dots.empty:
+            layers.insert(
+                0,
+                alt.Chart(dots)
+                .transform_calculate(jitter="(random() - 0.5) * 12")
+                .mark_circle(size=14, color=STATUS_MUTED, opacity=0.35)
+                .encode(
+                    x=alt.X("Value:Q", scale=x_scale),
+                    y=y,
+                    yOffset=alt.YOffset("jitter:Q", scale=alt.Scale(domain=[-6, 6], range=[-6, 6])),
+                    tooltip=[alt.Tooltip("Symbol:N"), alt.Tooltip("Value:Q", format=".1f", title="Value (%)")],
+                ),
+            )
+
+    if pd.notna(reference_value):
+        ref = pd.DataFrame({"x": [reference_value], "label": [f"All companies: {reference_value:.0f}%"]})
+        layers.append(
+            alt.Chart(ref).mark_rule(color=STATUS_MUTED, strokeDash=[4, 3]).encode(x=alt.X("x:Q", scale=x_scale))
         )
-        .properties(height=height)
-    )
+        layers.append(
+            alt.Chart(ref)
+            .mark_text(align="left", baseline="bottom", dx=4, dy=-2, color=STATUS_MUTED, fontSize=11)
+            .encode(x=alt.X("x:Q", scale=x_scale), y=alt.value(0), text="label:N")
+        )
+
+    edges = edge_counts[edge_counts["Industry"].isin(order)] if not edge_counts.empty else edge_counts
+    if not edges.empty:
+        left = edges[edges["Below"] > 0].assign(Edge=lo, Text=lambda f: f["Below"].astype(str) + " ◂")
+        right = edges[edges["Above"] > 0].assign(Edge=hi, Text=lambda f: f["Above"].astype(str) + " ▸")
+        for part, align, dx, detail in [(left, "left", 8, "Below Detail"), (right, "right", -8, "Above Detail")]:
+            if part.empty:
+                continue
+            layers.append(
+                alt.Chart(part)
+                .mark_text(align=align, dx=dx, fontSize=10, color=STATUS_MUTED)
+                .encode(
+                    x=alt.X("Edge:Q", scale=x_scale),
+                    y=y,
+                    text="Text:N",
+                    tooltip=[alt.Tooltip(f"{detail}:N", title="Beyond the axis")],
+                )
+            )
+
+    chart = alt.layer(*layers).properties(height=height)
     st.altair_chart(chart, use_container_width=True)
 
 
@@ -362,3 +536,250 @@ def render_histogram_chart(series: pd.Series, bins: int = 20, markers: dict[str,
             chart = chart + rules
 
     st.altair_chart(chart, use_container_width=True)
+
+
+# Life-cycle phase colours, shared by the deep dive, the timeline, the map and
+# the life-cycle summary (moved here from pages/industries.py).
+LIFECYCLE_PHASE_COLORS = {
+    "Emergent": "#f5a623",  # amber: early, still uncertain
+    "Growth": "#0ca30c",  # green (tables.py's STATUS_GOOD)
+    "Mature": "#4c78a8",  # blue (BASE_COLOR)
+    "Decline": "#d03b3b",  # red (tables.py's STATUS_CRITICAL)
+}
+NO_PHASE_COLOR = "#d9d7d1"
+NO_PHASE_LABEL = "No phase"
+EDGE_SHAPES = {"right": "triangle-right", "left": "triangle-left", "up": "triangle-up", "down": "triangle-down"}
+
+
+def _phase_color_scale() -> alt.Scale:
+    return alt.Scale(
+        domain=list(LIFECYCLE_PHASE_COLORS) + [NO_PHASE_LABEL],
+        range=list(LIFECYCLE_PHASE_COLORS.values()) + [NO_PHASE_COLOR],
+    )
+
+
+def _pct(value, digits: int = 1) -> str:
+    return "—" if value is None or pd.isna(value) else f"{value:.{digits}f}%"
+
+
+def _text_layer(row: dict, x_scale, y_scale, **mark) -> alt.Chart:
+    return alt.Chart(pd.DataFrame([row])).mark_text(**mark).encode(
+        x=alt.X("x:Q", scale=x_scale), y=alt.Y("y:Q", scale=y_scale), text="text:N"
+    )
+
+
+def render_industry_map(
+    frame: pd.DataFrame,
+    x_domain: tuple[float, float],
+    y_domain: tuple[float, float],
+    ref: float,
+    return_line: float,
+    level_plural: str,
+    return_label: str,
+    show_trail: pd.Series,
+    show_label: pd.Series,
+    key: str,
+):
+    """Industry map (Spec 6): one bubble per group at (growth now, return now),
+    area = market cap, colour = life-cycle phase, diamond = cyclical. A thin
+    line runs from a hollow dot (one window ago) to the bubble for rows where
+    `show_trail` is True, and for any bubble under the pointer. Points beyond
+    the axis range are drawn at the edge as an outward triangle. Dashed lines
+    at the reference growth and at `return_line` split the four corners.
+    Returns Streamlit's selection event (a click selects one group, under the
+    selection name "pick")."""
+    if frame.empty:
+        st.caption("Not enough data")
+        return None
+    xlo, xhi = x_domain
+    ylo, yhi = y_domain
+    data = frame.copy()
+    data["X"] = data["Growth Now (%)"].clip(xlo, xhi)
+    data["Y"] = data["Return Now (%)"].clip(ylo, yhi)
+    data["X0"] = data["Growth Then (%)"].clip(xlo, xhi)
+    data["Y0"] = data["Return Then (%)"].clip(ylo, yhi)
+    edge = pd.Series(None, index=data.index, dtype="object")
+    edge[data["Return Now (%)"] < ylo] = EDGE_SHAPES["down"]
+    edge[data["Return Now (%)"] > yhi] = EDGE_SHAPES["up"]
+    edge[data["Growth Now (%)"] < xlo] = EDGE_SHAPES["left"]
+    edge[data["Growth Now (%)"] > xhi] = EDGE_SHAPES["right"]
+    data["Edge"] = edge
+    data["Shape"] = data["Cyclical"].map({True: "Cyclical (diamond)", False: "Not cyclical (circle)"})
+    data["Phase Colour"] = data["Phase"].fillna(NO_PHASE_LABEL)
+    data["ShowTrail"] = show_trail.reindex(data.index).fillna(False).astype(bool)
+    data["Label"] = show_label.reindex(data.index).fillna(False).astype(bool)
+    data["Growth text"] = [
+        f"{_pct(t)} → {_pct(n)} per year ({wt} → {wn})"
+        for t, n, wt, wn in zip(
+            data["Growth Then (%)"], data["Growth Now (%)"], data["Window Years Then"], data["Window Years"]
+        )
+    ]
+    data["Return text"] = [f"{_pct(t)} → {_pct(n)}" for t, n in zip(data["Return Then (%)"], data["Return Now (%)"])]
+    data["COVID text"] = data["COVID Window"].map({True: "Window includes FY21 (COVID)", False: ""})
+    data["Market cap text"] = data["Market Cap (Cr)"].map(lambda v: "—" if pd.isna(v) else f"₹{v:,.0f} Cr")
+    tooltip = [
+        alt.Tooltip("Industry:N", title="Group"),
+        alt.Tooltip("Parent Sector:N", title="Sector"),
+        alt.Tooltip("Companies:Q"),
+        alt.Tooltip("Market cap text:N", title="Market cap"),
+        alt.Tooltip("Growth text:N", title="Growth"),
+        alt.Tooltip("Return text:N", title=return_label),
+        alt.Tooltip("Phase Label:N", title="Phase"),
+        alt.Tooltip("Dominance:N", title="Note"),
+        alt.Tooltip("COVID text:N", title="COVID"),
+    ]
+    x_scale = alt.Scale(domain=[xlo, xhi], nice=False, zero=False)
+    y_scale = alt.Scale(domain=[ylo, yhi], nice=False, zero=False)
+    window_title = data["Window Years"].mode().iloc[0] if data["Window Years"].notna().any() else ""
+    x_axis = alt.Axis(title=f"Revenue growth per year, {window_title} (like-for-like)", labelExpr="datum.value + '%'")
+    y_axis = alt.Axis(title=f"Median {return_label}, latest year", labelExpr="datum.value + '%'")
+    x = alt.X("X:Q", scale=x_scale, axis=x_axis)
+    y = alt.Y("Y:Q", scale=y_scale, axis=y_axis)
+
+    hover = alt.selection_point(name="hover", on="pointerover", clear="pointerout", fields=["Industry"], empty=False)
+    pick = alt.selection_point(name="pick", on="click", fields=["Industry"])
+    with_then = data.dropna(subset=["X0", "Y0"])
+    in_range = data[data["Edge"].isna()]
+    off_range = data[data["Edge"].notna()]
+
+    layers = []
+    # Reference lines and corner labels first, so the bubbles draw on top.
+    refs = pd.DataFrame({"x": [ref], "y": [return_line]})
+    dashed = dict(color=STATUS_MUTED, strokeDash=[5, 4])
+    layers.append(alt.Chart(refs).mark_rule(**dashed).encode(x=alt.X("x:Q", scale=x_scale)))
+    layers.append(alt.Chart(refs).mark_rule(**dashed).encode(y=alt.Y("y:Q", scale=y_scale)))
+    muted = dict(color=STATUS_MUTED, fontSize=10)
+    layers.append(_text_layer(
+        {"x": ref, "y": yhi, "text": f"Reference growth ({ref:.0f}%)"}, x_scale, y_scale,
+        align="left", baseline="top", dx=4, dy=4, **muted,
+    ))
+    layers.append(_text_layer(
+        {"x": xhi, "y": return_line, "text": f"Median of {level_plural}"}, x_scale, y_scale,
+        align="right", baseline="bottom", dx=-4, dy=-4, **muted,
+    ))
+    corner_style = dict(color="#b0aea8", fontSize=12, fontWeight="bold")
+    for cx, cy, text, align, baseline in [
+        (xhi, yhi, "Compounders", "right", "top"),
+        (xhi, ylo, "Capital-hungry growth", "right", "bottom"),
+        (xlo, yhi, "Cash cows", "left", "top"),
+        (xlo, ylo, "Struggling", "left", "bottom"),
+    ]:
+        layers.append(_text_layer(
+            {"x": cx, "y": cy, "text": text}, x_scale, y_scale, align=align, baseline=baseline,
+            dx=-6 if align == "right" else 6, dy=18 if baseline == "top" else -6, **corner_style,
+        ))
+
+    trail = dict(color=STATUS_MUTED, strokeWidth=1.3)
+    then_x, then_y = alt.X("X0:Q", scale=x_scale), alt.Y("Y0:Q", scale=y_scale)
+    shown = with_then[with_then["ShowTrail"]]
+    if not shown.empty:
+        layers.append(alt.Chart(shown).mark_rule(opacity=0.6, **trail).encode(x=then_x, y=then_y, x2="X", y2="Y"))
+        layers.append(
+            alt.Chart(shown).mark_point(filled=False, size=28, color=STATUS_MUTED, strokeWidth=1.2, opacity=0.9)
+            .encode(x=then_x, y=then_y)
+        )
+    size = alt.Size("Market Cap (Cr):Q", scale=alt.Scale(type="sqrt", range=[25, 1400]), legend=None)
+    color = alt.Color("Phase Colour:N", scale=_phase_color_scale(), title="Life-cycle phase")
+    bubbles = alt.Chart(in_range).mark_point(filled=True, opacity=0.7, stroke="white", strokeWidth=0.8).encode(
+        x=x, y=y, size=size, color=color,
+        shape=alt.Shape(
+            "Shape:N",
+            scale=alt.Scale(domain=["Not cyclical (circle)", "Cyclical (diamond)"], range=["circle", "diamond"]),
+            title="Shape",
+        ),
+        tooltip=tooltip,
+    ).add_params(hover, pick)
+    # Trails for the bubble under the pointer, whatever the Trails setting.
+    if not with_then.empty:
+        layers.append(
+            alt.Chart(with_then).mark_rule(**trail).encode(
+                x=then_x, y=then_y, x2="X", y2="Y",
+                opacity=alt.condition(hover, alt.value(0.95), alt.value(0.0)),
+            )
+        )
+        layers.append(
+            alt.Chart(with_then).mark_point(filled=False, size=28, color=STATUS_MUTED, strokeWidth=1.2).encode(
+                x=then_x, y=then_y, opacity=alt.condition(hover, alt.value(0.95), alt.value(0.0)),
+            )
+        )
+    layers.append(bubbles)
+    # Off-chart groups: an outward triangle at the edge, one layer per direction
+    # with a fixed mark shape so they don't share (and hide) the Shape legend.
+    for edge_shape in EDGE_SHAPES.values():
+        part = off_range[off_range["Edge"] == edge_shape]
+        if not part.empty:
+            layers.append(
+                alt.Chart(part).mark_point(shape=edge_shape, filled=True, size=70, opacity=0.85).encode(
+                    x=x, y=y, color=color, tooltip=tooltip,
+                )
+            )
+    labelled = data[data["Label"] & data["Edge"].isna()]
+    if not labelled.empty:
+        layers.append(
+            alt.Chart(labelled).mark_text(dy=-11, fontSize=10, color="#3a3a3a").encode(x=x, y=y, text="Industry:N")
+        )
+    chart = alt.layer(*layers).properties(height=560)
+    return st.altair_chart(chart, use_container_width=True, on_select="rerun", selection_mode=["pick"], key=key)
+
+
+def render_phase_timeline(
+    panel: pd.DataFrame,
+    order: list[str],
+    row_labels: dict[str, str],
+    years: list[str],
+    level_name: str,
+    latest_year: str,
+    key: str,
+):
+    """Life-cycle timeline (Spec 7): one row per group, one column per fiscal
+    year, coloured by phase (light grey where there is none). A small "c"
+    marks cyclical groups' cells, a dot marks windows that include FY21, and
+    the latest column shows ↗ / ↘ for speeding up / slowing. `order` is the
+    group order to draw (gap rows included); `row_labels` maps each group to
+    its y label (e.g. "Oil · cyclical"). Returns the selection event (click a
+    cell to pick its group, selection name "pick")."""
+    data = panel[panel["Industry"].isin(order) & panel["Year"].isin(years)].copy()
+    if data.empty:
+        st.caption("Not enough data")
+        return None
+    data["Row"] = data["Industry"].map(row_labels)
+    y_order = [row_labels.get(g, g) for g in order]
+    data["Phase Colour"] = data["Phase"].fillna(NO_PHASE_LABEL)
+    data["Growth text"] = [
+        f"{w}: {g:.1f}% per year" if pd.notna(g) else "not enough data"
+        for w, g in zip(data["Window Years"], data["Window Growth (%)"])
+    ]
+    data["Qualifier text"] = data["Qualifier"].fillna("")
+    data["Arrow"] = ""
+    latest = data["Year"] == latest_year
+    data.loc[latest & (data["Qualifier"] == "speeding up"), "Arrow"] = "↗"
+    data.loc[latest & (data["Qualifier"] == "slowing"), "Arrow"] = "↘"
+    data["C"] = data["Cyclical"].map({True: "c", False: ""})
+    data["Dot"] = data["COVID Window"].map({True: "•", False: ""})
+    if "Dominance" not in data.columns:
+        data["Dominance"] = ""
+    data["Dominance"] = data["Dominance"].fillna("")
+    tooltip = [
+        alt.Tooltip("Industry:N", title=level_name),
+        alt.Tooltip("Year:N"),
+        alt.Tooltip("Phase Colour:N", title="Phase"),
+        alt.Tooltip("Growth text:N", title="Window growth"),
+        alt.Tooltip("Qualifier text:N", title="Direction"),
+        alt.Tooltip("Dominance:N", title="Note"),
+    ]
+    height = _category_height(len(y_order))
+    x = alt.X("Year:N", sort=years, scale=alt.Scale(domain=years), title=None, axis=alt.Axis(orient="top", labelAngle=0))
+    y = _category_axis(y_order, level_name, field="Row")
+    pick = alt.selection_point(name="pick", on="click", fields=["Industry"])
+    base = alt.Chart(data).encode(x=x, y=y, tooltip=tooltip)
+    cells = base.mark_rect(stroke="white", strokeWidth=1).encode(
+        color=alt.Color("Phase Colour:N", scale=_phase_color_scale(), title="Phase", legend=alt.Legend(orient="bottom"))
+    ).add_params(pick)
+    marker_color = alt.condition(
+        alt.datum["Phase Colour"] == NO_PHASE_LABEL, alt.value(TEXT_DARK), alt.value(TEXT_LIGHT)
+    )
+    arrows = base.mark_text(fontSize=13, fontWeight="bold").encode(text="Arrow:N", color=marker_color)
+    cyclical = base.mark_text(fontSize=9, dx=-14, dy=-5).encode(text="C:N", color=marker_color)
+    dots = base.mark_text(fontSize=11, dx=14, dy=-4).encode(text="Dot:N", color=marker_color)
+    chart = alt.layer(cells, arrows, cyclical, dots).properties(height=height)
+    return st.altair_chart(chart, use_container_width=True, on_select="rerun", selection_mode=["pick"], key=key)

@@ -3,6 +3,8 @@ import streamlit as st
 
 from charts import render_trend_chart
 from data_loader import (
+    RETURN_RATIO_CAP,
+    RETURN_RATIO_FLOOR,
     build_trend_frame,
     company_market_share_summary,
     company_market_share_trend,
@@ -12,6 +14,10 @@ from data_loader import (
     load_raw,
     load_universe_cache,
     merge_market_data,
+    merge_ownership_data,
+    nalanda_company_summary,
+    return_ratio_display_table,
+    return_ratio_notes,
 )
 from layout import section
 from overrides import resolve_overrides
@@ -79,12 +85,14 @@ if symbol:
     own_share = pd.DataFrame()
     industry_share = pd.DataFrame()
     share_trend = pd.DataFrame()
+    ownership = None
     if universe is not None:
-        universe = merge_market_data(universe, sheets)
+        universe = merge_ownership_data(merge_market_data(universe, sheets), sheets)
         # Reads the plain "_saved" shadow keys pages/screens.py's widgets copy
         # themselves into on every run — see overrides.resolve_overrides.
         overrides = resolve_overrides(st.session_state)
         filters_table = evaluate_screens_for_company(universe, symbol, overrides)
+        ownership = nalanda_company_summary(universe, symbol, overrides["nalanda_funnel"])
 
         share_summary = company_market_share_summary(universe)
         own_share = share_summary.loc[share_summary["Symbol"] == symbol]
@@ -123,6 +131,34 @@ if symbol:
                 use_container_width=True,
                 hide_index=True,
                 column_config=tri_state_column_config(["Passes"]),
+            )
+
+        section("Ownership and accounts")
+        if universe is None:
+            st.info("Run the Screens page (click Refresh if it's never been run) to see ownership data here.")
+        elif ownership is None:
+            st.caption("Not in the Screens cache — click Refresh on the Screens page.")
+        else:
+            def show(value, fmt="{}"):
+                return "—" if pd.isna(value) else fmt.format(value)
+
+            ocol1, ocol2, ocol3, ocol4, ocol5, ocol6 = st.columns(6)
+            ocol1.metric("Owner type", show(ownership["Owner type"]))
+            ocol2.metric("Group", show(ownership["Group"]))
+            ocol3.metric("Diversified / holdco", show(ownership["Diversified / holdco"]))
+            ocol4.metric("Promoter holding", show(ownership["Promoter holding"], "{:.2f}%"))
+            ocol5.metric("Pledged", show(ownership["Pledged percentage"], "{:.2f}%"))
+            ocol6.metric("Change in holding", show(ownership["Change in promoter holding"], "{:+.2f} pp"))
+            ccol1, ccol2, ccol3, ccol4 = st.columns(4)
+            for col, year in zip([ccol1, ccol2, ccol3], [1, 2, 3]):
+                col.metric(f"C-score Y{year}", show(ownership[f"C-score Y{year}"], "{:.0f}"))
+            risk = ownership["risk"]
+            ccol4.metric("Nalanda risk gates", "✓ Pass" if risk is True else ("✗ Fail" if risk is False else "—"))
+            if ownership["failed_because"]:
+                st.caption(f"Failed because: {ownership['failed_because']}")
+            st.caption(
+                "Nalanda Funnel tab settings (Screens page). The C-score counts red flags out of 5 "
+                "(6 with asset growth switched on); the Final verdict is in the Filters table above."
             )
 
         section("Market share")
@@ -181,6 +217,16 @@ if symbol:
                 st.caption(title)
                 frame = build_trend_frame(view["income_statement"], rows)
                 render_trend_chart(frame, x_field="FY", x_type="N")
+
+        section("Returns (%)")
+        st.dataframe(return_ratio_display_table(view["income_statement"]), use_container_width=True)
+        return_notes = return_ratio_notes(view["income_statement"])
+        st.caption(
+            f"Return ratios are bounded to {RETURN_RATIO_FLOOR:.0f}%…{RETURN_RATIO_CAP:.0f}%. "
+            "▲ = shown at the cap, ▼ = shown at the floor."
+        )
+        if return_notes:
+            st.caption("  \n".join(return_notes))
 
     with financials_tab:
         st.subheader("Quarterly financials")

@@ -10,6 +10,7 @@ from data_loader import (
     load_raw,
     load_universe_cache,
     merge_market_data,
+    merge_ownership_data,
     minimum_variance_weights,
     optimal_shrinkage_intensity,
     portfolio_fundamentals,
@@ -60,7 +61,7 @@ col5.metric("Portfolio PE", f"{portfolio_pe:.2f}" if pd.notna(portfolio_pe) else
 # Computed once, before the tabs below, since Quality and Diversification both read it.
 universe = load_universe_cache()
 if universe is not None:
-    universe = merge_market_data(universe, sheets)
+    universe = merge_ownership_data(merge_market_data(universe, sheets), sheets)
 
 holdings_tab, quality_tab, diversification_tab, optimization_tab = st.tabs(
     ["Holdings", "Quality", "Diversification", "Optimization"]

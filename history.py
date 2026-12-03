@@ -22,6 +22,8 @@ import numpy as np
 import pandas as pd
 
 from data_loader import (
+    MAGIC_FORMULA_DEFAULT_MIN_MARKET_CAP,
+    MAGIC_FORMULA_VERSION,
     MOAT_METRIC_CONFIG,
     RAW_FILE,
     SCREEN_LABELS,
@@ -59,7 +61,7 @@ DEFAULT_BENCHMARK_FLOOR = 500.0
 FLOOR_SOURCES = {
     "vijay_malik": ("vijay_malik", "market_cap", 500.0),
     "net_net": ("net_net", "min_mcap", 0.0),
-    "magic_formula": ("magic_formula", "min_market_cap", 5000.0),
+    "magic_formula": ("magic_formula", "min_market_cap", MAGIC_FORMULA_DEFAULT_MIN_MARKET_CAP),
     "relative_valuation": ("relative_valuation", "min_market_cap", 0.0),
     "underestimated": ("underestimated", "mcap_floor", 500.0),
 }
@@ -122,7 +124,8 @@ def build_screen_snapshot(
     """One row per universe company: classification, Market Cap/CMP/PE, every
     SCREEN_LABELS verdict (True/False/pd.NA), the two composite scores, the
     full Magic Formula ranks and the Underestimated track/rank. `universe`
-    must already have Market data merged (merge_market_data()).
+    must already have Market and ownership data merged (merge_market_data(),
+    merge_ownership_data()).
 
     Returns (frame, meta); meta holds the overrides used, the workbook's
     modified time, the app's git commit and the universe size.
@@ -172,8 +175,42 @@ def build_screen_snapshot(
         "git_commit": git_commit if git_commit is not None else git_commit_hash(),
         "universe_size": int(len(frame)),
         "overrides": overrides,
+        "magic_formula_version": MAGIC_FORMULA_VERSION,
     }
     return frame, meta
+
+
+# The day each Magic Formula version took effect. Version 2 ("SPEC - Magic
+# Formula inputs.md"): operating TTM EBIT and a debt-minus-cash EV. Version 3
+# ("SPEC - Magic Formula ROC ranking.md"): ROC ranked uncapped, capital <= 0
+# excluded. Snapshots saved before version 2 have no "magic_formula_version"
+# key and count as version 1.
+MAGIC_FORMULA_VERSION_DATES = {2: date(2026, 11, 23), 3: date(2026, 12, 3)}
+MAGIC_FORMULA_V2_DATE = MAGIC_FORMULA_VERSION_DATES[2]
+
+
+def magic_formula_version(meta: dict | None) -> int:
+    """The Magic Formula definition a snapshot's ranks used. `None` stands for
+    the live end point, which always uses the current definition."""
+    if meta is None:
+        return MAGIC_FORMULA_VERSION
+    return int(meta.get("magic_formula_version", 1))
+
+
+def magic_formula_version_note(start_meta: dict | None, end_meta: dict | None) -> str | None:
+    """A one-line warning when a Magic Formula list's start snapshot used an
+    older definition than its end point; None otherwise. Old snapshots are
+    never rewritten, so their ranks stay as they were computed. The date is
+    the latest change between the two versions."""
+    start, end = magic_formula_version(start_meta), magic_formula_version(end_meta)
+    if start < end:
+        changes = [d for v, d in MAGIC_FORMULA_VERSION_DATES.items() if start < v <= end]
+        changed_on = max(changes) if changes else MAGIC_FORMULA_V2_DATE
+        return (
+            f"Magic Formula definition changed on {changed_on:%d %b %Y}; "
+            "earlier picks used the old definition."
+        )
+    return None
 
 
 def snapshot_pass_counts(frame: pd.DataFrame) -> pd.DataFrame:
@@ -242,6 +279,10 @@ def load_snapshot(snapshot_date: date, folder: str = SNAPSHOT_FOLDER) -> tuple[p
     for label in SCREEN_COLUMNS:
         if label in frame.columns:
             frame[label] = frame[label].map(_tri_state).astype(object)
+        else:
+            # A snapshot saved before this screen existed (e.g. the Nalanda
+            # Funnel columns): no verdict, not a fail.
+            frame[label] = pd.Series(pd.NA, index=frame.index, dtype=object)
     meta: dict = {}
     if os.path.exists(json_path):
         with open(json_path, encoding="utf-8") as fh:

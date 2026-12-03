@@ -6,6 +6,8 @@ from data_loader import (
     BOTTOM_UP_BS_ROWS,
     BOTTOM_UP_IS_ROWS,
     CCP_EXTRA_CACHE_ROWS,
+    NALANDA_FUNNEL_EXTRA_CACHE_ROWS,
+    cscore_cache_columns,
     CPI_BASKET_CATEGORIES,
     MOAT_METRIC_CONFIG,
     _cagr_pct,
@@ -36,9 +38,6 @@ from data_loader import (
     get_company_view,
     company_market_share_summary,
     company_market_share_trend,
-    industry_lifecycle_points,
-    industry_lifecycle_summary,
-    industry_lifecycle_trend,
     industry_metric_heatmap_frame,
     industry_metric_median_trend,
     industry_metric_spread_frame,
@@ -50,7 +49,11 @@ from data_loader import (
     macro_latest_snapshot,
     macro_trend_frame,
     macro_yoy_frame,
+    magic_formula_excluded,
+    magic_formula_exclusion_detail,
+    magic_formula_inputs,
     magic_formula_ranking,
+    op_ebit_ttm,
     market_share_movement_passes,
     merge_market_data,
     metric_moat_passes,
@@ -870,10 +873,19 @@ def test_build_universe_cache_returns_one_row_per_symbol_and_reports_progress():
         "Rev TTM (Cr)", "Net TTM (Cr)", "Exp TTM (Cr)",
         "NetWorth Y1 (Cr)", "NetWorth Y8 (Cr)", "OI Y1 (Cr)",
         "Rev Prior TTM (Cr)", "Net Prior TTM (Cr)",
+        # Magic Formula inputs (SPEC - Magic Formula inputs.md).
+        "OpEBIT TTM (Cr)", "OpEBIT Latest (Cr)", "OpEBIT Basis",
+        "Borr Latest (Cr)", "NB Latest (Cr)", "WC Latest (Cr)", "Invest Latest (Cr)",
     }
     expected_cols |= {f"Int Y{y} (Cr)" for y in range(1, 11)} | {f"CFO Y{y} (Cr)" for y in range(1, 11)}
-    rows_needed = {config["row"] for config in MOAT_METRIC_CONFIG.values()} | CCP_EXTRA_CACHE_ROWS
+    rows_needed = (
+        {config["row"] for config in MOAT_METRIC_CONFIG.values()} | CCP_EXTRA_CACHE_ROWS
+        | NALANDA_FUNNEL_EXTRA_CACHE_ROWS
+    )
     expected_cols |= {f"{row} Y{y} (%)" for row in rows_needed for y in range(1, 11)}
+    # Nalanda Funnel: NetWorth for every year (D1 every-year) + C-score flags (O5).
+    expected_cols |= {f"NetWorth Y{y} (Cr)" for y in range(1, 11)}
+    expected_cols |= set(cscore_cache_columns())
     expected_cols |= {
         f"{row} Y{y} (Cr)" for row in [*BOTTOM_UP_IS_ROWS, *BOTTOM_UP_BS_ROWS] for y in range(1, 11)
     }
@@ -1723,67 +1735,11 @@ def test_industry_metric_median_trend_filters_to_group_value():
     assert result["Y1"] == pytest.approx(15.0)
 
 
-# --- industry_lifecycle_trend / industry_lifecycle_points -----------------------------
+# --- industry_lifecycle_points ------------------------------------------------------
+# industry_lifecycle_trend/_summary were replaced by Spec 5's method; their tests are
+# in tests/test_lifecycle.py.
 
-def _lifecycle_fixture(extra_companies: list[dict] | None = None) -> pd.DataFrame:
-    """Two companies ("A", "B") in Industry "Grp" with 5 years of revenue
-    (Rev Y1 (Cr) = latest ... Rev Y5 (Cr) = oldest) crafted so that, read
-    chronologically oldest-to-latest, total revenue and its growth rate plus
-    each company's share of it produce exactly one of each phase in order:
-    Emergent -> Growth -> Mature -> Decline (the oldest year, Y5, has no
-    prior year to compute growth from, so it's always NA). `extra_companies`
-    lets a test add unrelated companies/groups that must not affect "Grp".
-    """
-    companies = [
-        {
-            "Symbol": "A",
-            "Industry": "Grp",
-            "Rev Y5 (Cr)": 50.0, "Rev Y4 (Cr)": 100.0, "Rev Y3 (Cr)": 80.0, "Rev Y2 (Cr)": 84.0, "Rev Y1 (Cr)": 75.0,
-        },
-        {
-            "Symbol": "B",
-            "Industry": "Grp",
-            "Rev Y5 (Cr)": 50.0, "Rev Y4 (Cr)": 30.0, "Rev Y3 (Cr)": 80.0, "Rev Y2 (Cr)": 84.0, "Rev Y1 (Cr)": 75.0,
-        },
-    ]
-    if extra_companies:
-        companies += extra_companies
-    return pd.DataFrame(companies)
-
-
-def test_industry_lifecycle_trend_classifies_known_sequence():
-    universe = _lifecycle_fixture()
-
-    result = industry_lifecycle_trend(universe, "Industry", "Grp", years=5, mature_growth_threshold=8.0)
-
-    # Chronological: Y5 (oldest, no prior year) -> Y4 -> Y3 -> Y2 -> Y1 (latest).
-    assert list(result.index) == ["Y5", "Y4", "Y3", "Y2", "Y1"]
-    assert pd.isna(result.loc["Y5", "Phase"])
-    assert result.loc["Y4", "Phase"] == "Emergent"  # 30% growth, HHI still rising (A dominant)
-    assert result.loc["Y3", "Phase"] == "Growth"  # ~23% growth, HHI now falling (B caught up)
-    assert result.loc["Y2", "Phase"] == "Mature"  # 5% growth, below the 8% threshold
-    assert result.loc["Y1", "Phase"] == "Decline"  # revenue falls from 168 to 150
-
-    assert result.loc["Y5", "Revenue (Cr)"] == pytest.approx(100.0)
-    assert result.loc["Y4", "Revenue (Cr)"] == pytest.approx(130.0)
-    assert result.loc["Y1", "Revenue (Cr)"] == pytest.approx(150.0)
-
-
-def test_industry_lifecycle_trend_filters_to_group_value():
-    universe = _lifecycle_fixture(extra_companies=[
-        {
-            "Symbol": "C",
-            "Industry": "Other",
-            "Rev Y5 (Cr)": 9999.0, "Rev Y4 (Cr)": 9999.0, "Rev Y3 (Cr)": 9999.0,
-            "Rev Y2 (Cr)": 9999.0, "Rev Y1 (Cr)": 9999.0,
-        },
-    ])
-
-    result = industry_lifecycle_trend(universe, "Industry", "Grp", years=5, mature_growth_threshold=8.0)
-
-    assert result.loc["Y5", "Revenue (Cr)"] == pytest.approx(100.0)
-    assert result.loc["Y4", "Phase"] == "Emergent"
-    assert result.loc["Y1", "Phase"] == "Decline"
+from lifecycle import industry_lifecycle_points  # noqa: E402
 
 
 def test_industry_lifecycle_points_finds_first_transition_of_each_kind():
@@ -2339,44 +2295,6 @@ def test_efficient_frontier_from_returns_infeasible_sector_caps_returns_empty():
     assert frontier.empty
 
 
-def test_industry_lifecycle_summary_counts_by_level_and_phase():
-    # "Grp": the same crafted sequence as _lifecycle_fixture -> latest phase Decline.
-    decline_group = _lifecycle_fixture()
-
-    # "Flat": constant revenue every year -> 0% growth every year after the
-    # first -> Mature the whole window.
-    mature_group = pd.DataFrame([
-        {
-            "Symbol": "C", "Industry": "Flat",
-            "Rev Y5 (Cr)": 100.0, "Rev Y4 (Cr)": 100.0, "Rev Y3 (Cr)": 100.0, "Rev Y2 (Cr)": 100.0, "Rev Y1 (Cr)": 100.0,
-        },
-        {
-            "Symbol": "D", "Industry": "Flat",
-            "Rev Y5 (Cr)": 100.0, "Rev Y4 (Cr)": 100.0, "Rev Y3 (Cr)": 100.0, "Rev Y2 (Cr)": 100.0, "Rev Y1 (Cr)": 100.0,
-        },
-    ])
-    universe = pd.concat([decline_group, mature_group], ignore_index=True)
-
-    result = industry_lifecycle_summary(
-        universe, levels=["Industry"], years=5, mature_growth_threshold=8.0, min_companies=2
-    )
-
-    assert result.loc["Industry", "Decline"] == 1  # "Grp"
-    assert result.loc["Industry", "Mature"] == 1  # "Flat"
-    assert result.loc["Industry", "Emergent"] == 0
-    assert result.loc["Industry", "Growth"] == 0
-    assert result.loc["Industry", "Not Classified"] == 0
-
-
-def test_industry_lifecycle_summary_excludes_thin_groups():
-    universe = _lifecycle_fixture()  # "Grp" has only 2 companies, below the default min_companies=5
-
-    result = industry_lifecycle_summary(universe, levels=["Industry"], mature_growth_threshold=8.0)
-
-    assert result.loc["Industry", "Not Classified"] == 1
-    assert result.loc["Industry", "Decline"] == 0
-
-
 # --- portfolio_metric_trend ---------------------------------------------------------
 
 def test_portfolio_metric_trend_weighted_average_per_year():
@@ -2776,40 +2694,50 @@ def test_company_vantage_metrics_interim_bs_column_used_for_balances_not_flows()
 # --- magic_formula_ranking -----------------------------------------------------------
 
 def _magic_formula_universe(companies: dict) -> pd.DataFrame:
-    """companies: {Symbol: {"market_cap":, "total_liab_ex_equity":, "pbit":, "roc":}}."""
+    """companies: {Symbol: {"market_cap", "ebit", optional "borr", "cash", "nb", "wc",
+    "sector", "ttm" (False -> annual EBIT only), "oi", "pbit"}}."""
     rows = []
     for symbol, c in companies.items():
+        ttm = c.get("ttm", True)
         rows.append({
             "Symbol": symbol,
             "Industry": "Ind X",
+            "Sector": c.get("sector", "Sector X"),
             "Market Cap (Cr)": c["market_cap"],
-            "TotalLiabExEquity Latest (Cr)": c["total_liab_ex_equity"],
-            "PBIT Latest (Cr)": c["pbit"],
-            "MagicROC Latest (%)": c["roc"],
+            "OpEBIT TTM (Cr)": c["ebit"] if ttm else float("nan"),
+            "OpEBIT Latest (Cr)": c["ebit"],
+            "OpEBIT Basis": "TTM" if ttm else "Annual FY26",
+            "Borr Latest (Cr)": c.get("borr", 0.0),
+            "Cash Latest (Cr)": c.get("cash", 0.0),
+            "NB Latest (Cr)": c.get("nb", 100.0),
+            "WC Latest (Cr)": c.get("wc", 0.0),
+            "Invest Latest (Cr)": 0.0,
+            "PBIT Latest (Cr)": c.get("pbit", c["ebit"]),
+            "OI Y1 (Cr)": c.get("oi", 0.0),
         })
     return pd.DataFrame(rows)
 
 
 def test_magic_formula_ranking_matches_hand_computed_ranks():
-    # EV all = 1000 for A/C (TotalLiabExEquity 0/500), 2000 for B.
     universe = _magic_formula_universe({
-        "A": {"market_cap": 1000.0, "total_liab_ex_equity": 0.0, "pbit": 200.0, "roc": 50.0},   # EY=20%, ROC=50%
-        "B": {"market_cap": 2000.0, "total_liab_ex_equity": 0.0, "pbit": 200.0, "roc": 40.0},   # EY=10%, ROC=40%
-        "C": {"market_cap": 500.0, "total_liab_ex_equity": 500.0, "pbit": 150.0, "roc": 30.0},  # EY=15%, ROC=30%
+        # EV = Market Cap + Borr - Cash; ROC = EBIT / (NB + WC).
+        "A": {"market_cap": 1000.0, "ebit": 200.0, "nb": 400.0},                  # EY 20%, ROC 50%
+        "B": {"market_cap": 2000.0, "ebit": 200.0, "nb": 500.0},                  # EY 10%, ROC 40%
+        "C": {"market_cap": 500.0, "ebit": 150.0, "borr": 500.0, "nb": 500.0},    # EY 15%, ROC 30%
     })
 
-    result = magic_formula_ranking(universe, "MagicROC Latest (%)", min_market_cap=0.0)
+    result = magic_formula_ranking(universe, "plain", min_market_cap=0.0)
     by_symbol = result.set_index("Symbol")
 
     assert by_symbol.loc["A", "Earnings Yield (%)"] == 20.0
     assert by_symbol.loc["B", "Earnings Yield (%)"] == 10.0
     assert by_symbol.loc["C", "Earnings Yield (%)"] == 15.0
+    assert by_symbol.loc["A", "ROC (%)"] == 50.0
 
     # EY ranks (desc): A=1, C=2, B=3. ROC ranks (desc): A=1, B=2, C=3.
-    assert by_symbol.loc["A", "Total Rank"] == 2.0  # 1+1
-    assert by_symbol.loc["B", "Total Rank"] == 5.0  # 3+2
-    assert by_symbol.loc["C", "Total Rank"] == 5.0  # 2+3
-
+    assert by_symbol.loc["A", "Total Rank"] == 2.0
+    assert by_symbol.loc["B", "Total Rank"] == 5.0
+    assert by_symbol.loc["C", "Total Rank"] == 5.0
     assert by_symbol.loc["A", "Magic Rank"] == 1.0
     assert by_symbol.loc["B", "Magic Rank"] == 2.0  # tied with C, method="min"
     assert by_symbol.loc["C", "Magic Rank"] == 2.0
@@ -2817,26 +2745,171 @@ def test_magic_formula_ranking_matches_hand_computed_ranks():
 
 def test_magic_formula_ranking_market_cap_floor_excludes_company():
     universe = _magic_formula_universe({
-        "BIG": {"market_cap": 1000.0, "total_liab_ex_equity": 0.0, "pbit": 100.0, "roc": 20.0},
-        "TINY": {"market_cap": 50.0, "total_liab_ex_equity": 0.0, "pbit": 10.0, "roc": 20.0},
+        "BIG": {"market_cap": 1000.0, "ebit": 100.0},
+        "TINY": {"market_cap": 50.0, "ebit": 10.0},
     })
-
-    result = magic_formula_ranking(universe, "MagicROC Latest (%)", min_market_cap=100.0)
-
+    result = magic_formula_ranking(universe, "plain", min_market_cap=100.0)
     assert list(result["Symbol"]) == ["BIG"]
     assert result.set_index("Symbol").loc["BIG", "Magic Rank"] == 1.0
+    # Below the floor isn't an "exclusion": it's simply not a candidate.
+    assert magic_formula_excluded(universe, "plain", 100.0).empty
 
 
-def test_magic_formula_ranking_missing_roc_excludes_company_only():
+def test_magic_formula_ranking_missing_capital_excludes_company_only():
     universe = _magic_formula_universe({
-        "OK": {"market_cap": 1000.0, "total_liab_ex_equity": 0.0, "pbit": 100.0, "roc": 20.0},
-        "NODATA": {"market_cap": 1000.0, "total_liab_ex_equity": 0.0, "pbit": 100.0, "roc": float("nan")},
+        "OK": {"market_cap": 1000.0, "ebit": 100.0},
+        "NODATA": {"market_cap": 1000.0, "ebit": 100.0, "nb": float("nan")},
     })
-
-    result = magic_formula_ranking(universe, "MagicROC Latest (%)", min_market_cap=0.0)
-
+    result = magic_formula_ranking(universe, "plain", min_market_cap=0.0)
     assert list(result["Symbol"]) == ["OK"]
-    assert result.set_index("Symbol").loc["OK", "Magic Rank"] == 1.0
+    excluded = magic_formula_excluded(universe, "plain", 0.0).set_index("Symbol")
+    assert excluded.loc["NODATA", "Exclusion"] == "Missing data"
+
+
+def test_magic_formula_ev_uses_debt_minus_cash_not_operating_liabilities():
+    # Borr 100, OL 500 (only inside WC, never in EV), Cash 300, Market Cap 1,000 -> EV 800.
+    universe = _magic_formula_universe({"X": {"market_cap": 1000.0, "ebit": 80.0, "borr": 100.0, "cash": 300.0}})
+    universe["TotalLiabExEquity Latest (Cr)"] = 600.0  # Borr + OL: no longer read
+    inputs = magic_formula_inputs(universe, "plain").iloc[0]
+    assert inputs["EV (Cr)"] == 800.0
+    assert inputs["Earnings Yield (%)"] == 10.0
+
+
+def test_magic_formula_ex_cash_capital_and_negative_capital_is_excluded():
+    universe = _magic_formula_universe({
+        "X": {"market_cap": 1000.0, "ebit": 100.0, "nb": 300.0, "wc": 100.0, "cash": 200.0},
+        "NEG": {"market_cap": 1000.0, "ebit": 100.0, "nb": 50.0, "wc": -100.0},
+    })
+    plain = magic_formula_inputs(universe, "plain").set_index(universe["Symbol"])
+    ex_cash = magic_formula_inputs(universe, "ex_cash").set_index(universe["Symbol"])
+    assert plain.loc["X", "ROC (%)"] == 25.0      # 100 / 400
+    assert ex_cash.loc["X", "ROC (%)"] == 50.0    # 100 / (400 - 200)
+    assert np.isnan(plain.loc["NEG", "ROC (%)"])  # no ROC for capital <= 0
+    assert plain.loc["NEG", "Exclusion"] == "Capital ≤ 0 (ROC not meaningful)"
+    assert plain.loc["NEG", "Flag"] == ""
+
+
+# --- Magic Formula ROC ranking (SPEC - Magic Formula ROC ranking.md) ------------------
+
+def test_magic_formula_roc_is_ranked_uncapped():
+    # Same EY (same EBIT, same EV); raw ROC 300% vs 250% used to tie at the 200% cap.
+    universe = _magic_formula_universe({
+        "HIGH": {"market_cap": 1000.0, "ebit": 150.0, "nb": 50.0},  # ROC 300%
+        "MID": {"market_cap": 1000.0, "ebit": 150.0, "nb": 60.0},   # ROC 250%
+    })
+    ranked = magic_formula_ranking(universe, "plain", 0.0).set_index("Symbol")
+    assert ranked.loc["HIGH", "ROC (%)"] == 300.0
+    assert ranked.loc["MID", "ROC (%)"] == 250.0
+    assert ranked.loc["HIGH", "ROC Rank"] == 1.0
+    assert ranked.loc["MID", "ROC Rank"] == 2.0
+
+
+def test_magic_formula_capital_zero_or_negative_is_excluded_without_moving_ranks():
+    base = {
+        "A": {"market_cap": 1000.0, "ebit": 200.0, "nb": 400.0},
+        "B": {"market_cap": 2000.0, "ebit": 200.0, "nb": 500.0},
+        "C": {"market_cap": 500.0, "ebit": 150.0, "borr": 500.0, "nb": 500.0},
+    }
+    extra = {
+        "ZERO": {"market_cap": 1000.0, "ebit": 100.0, "nb": 100.0, "wc": -100.0},
+        "NEG": {"market_cap": 1000.0, "ebit": 100.0, "nb": 50.0, "wc": -100.0},
+    }
+    alone = magic_formula_ranking(_magic_formula_universe(base), "plain", 0.0).set_index("Symbol")
+    universe = _magic_formula_universe({**base, **extra})
+    ranked = magic_formula_ranking(universe, "plain", 0.0).set_index("Symbol")
+    assert set(ranked.index) == {"A", "B", "C"}
+    for column in ["EY Rank", "ROC Rank", "Magic Rank"]:
+        assert ranked[column].to_dict() == alone[column].to_dict()
+    reasons = magic_formula_excluded(universe, "plain", 0.0).set_index("Symbol")["Exclusion"]
+    assert reasons["ZERO"] == reasons["NEG"] == "Capital ≤ 0 (ROC not meaningful)"
+
+
+def test_magic_formula_capital_positive_plain_but_not_ex_cash():
+    universe = _magic_formula_universe({
+        "OK": {"market_cap": 1000.0, "ebit": 100.0, "nb": 400.0},
+        "CASHY": {"market_cap": 1000.0, "ebit": 100.0, "nb": 100.0, "wc": 100.0, "cash": 300.0},
+    })
+    assert "CASHY" in set(magic_formula_ranking(universe, "plain", 0.0)["Symbol"])
+    assert "CASHY" not in set(magic_formula_ranking(universe, "ex_cash", 0.0)["Symbol"])
+    reasons = magic_formula_excluded(universe, "ex_cash", 0.0).set_index("Symbol")["Exclusion"]
+    assert reasons["CASHY"] == "Capital ≤ 0 (ROC not meaningful)"
+    row = universe.set_index("Symbol").loc["CASHY"]
+    row["Symbol"] = "CASHY"
+    detail = magic_formula_exclusion_detail(row, "ex_cash", 0.0)
+    assert detail == (
+        "excluded: capital (Net Block + Working Capital − Cash) is ₹-100 Cr, not positive, "
+        "so return on capital isn't meaningful"
+    )
+
+
+def test_magic_formula_very_small_capital_base_flag():
+    universe = _magic_formula_universe({
+        "TINY": {"market_cap": 1000.0, "ebit": 100.0, "nb": 40.0},   # ROC 250%
+        "SMALL": {"market_cap": 1000.0, "ebit": 150.0, "nb": 100.0}, # ROC 150%
+    })
+    ranked = magic_formula_ranking(universe, "plain", 0.0).set_index("Symbol")
+    assert ranked.loc["TINY", "Flag"] == "Very small capital base (ROC 250%)"
+    assert ranked.loc["SMALL", "Flag"] == ""
+
+
+def test_magic_formula_exclusions_by_sector_ev_and_ebit_dont_move_other_ranks():
+    base = {
+        "A": {"market_cap": 1000.0, "ebit": 200.0, "nb": 400.0},
+        "B": {"market_cap": 2000.0, "ebit": 200.0, "nb": 500.0},
+    }
+    extra = {
+        "BANK": {"market_cap": 1000.0, "ebit": 900.0, "sector": "Financial Services"},
+        "POWERCO": {"market_cap": 1000.0, "ebit": 900.0, "sector": "Power"},
+        "CASHBOX": {"market_cap": 1000.0, "ebit": 900.0, "cash": 1500.0},
+        "LOSS": {"market_cap": 1000.0, "ebit": -50.0},
+    }
+    alone = magic_formula_ranking(_magic_formula_universe(base), "plain", 0.0).set_index("Symbol")
+    universe = _magic_formula_universe({**base, **extra})
+    ranked = magic_formula_ranking(universe, "plain", 0.0).set_index("Symbol")
+    assert set(ranked.index) == {"A", "B"}
+    assert ranked["Magic Rank"].to_dict() == alone["Magic Rank"].to_dict()
+    reasons = magic_formula_excluded(universe, "plain", 0.0).set_index("Symbol")["Exclusion"]
+    assert reasons["BANK"] == reasons["POWERCO"] == "Financial, power or utility sector"
+    assert reasons["CASHBOX"] == "Net cash exceeds market cap"
+    assert reasons["LOSS"] == "EBIT ≤ 0"
+
+
+def test_magic_formula_one_off_other_income_doesnt_change_rank_but_is_flagged():
+    universe = _magic_formula_universe({
+        "CLEAN": {"market_cap": 1000.0, "ebit": 100.0, "pbit": 110.0, "oi": 10.0},
+        "ONEOFF": {"market_cap": 1000.0, "ebit": 100.0, "pbit": 1100.0, "oi": 1000.0},  # OI = 10x EBIT
+    })
+    ranked = magic_formula_ranking(universe, "plain", 0.0).set_index("Symbol")
+    assert ranked.loc["CLEAN", "Earnings Yield (%)"] == ranked.loc["ONEOFF", "Earnings Yield (%)"]
+    assert ranked.loc["CLEAN", "ROC (%)"] == ranked.loc["ONEOFF", "ROC (%)"]
+    assert "OI > 50% of PBIT" in ranked.loc["ONEOFF", "Flag"]
+    assert ranked.loc["CLEAN", "Flag"] == ""
+    assert ranked.loc["ONEOFF", "OI share (%)"] == pytest.approx(90.9, abs=0.1)
+
+
+def test_magic_formula_annual_fallback_is_flagged():
+    universe = _magic_formula_universe({"OLD": {"market_cap": 1000.0, "ebit": 100.0, "ttm": False}})
+    row = magic_formula_ranking(universe, "plain", 0.0).iloc[0]
+    assert row["EBIT Basis"] == "Annual FY26"
+    assert row["EBIT Used (Cr)"] == 100.0
+    assert "Annual EBIT (no TTM)" in row["Flag"]
+
+
+def test_op_ebit_row_and_ttm_with_leading_empty_quarter_and_fallback():
+    quarterly = make_table(
+        {"Rev": [np.nan, 100.0, 100.0, 100.0, 100.0, 100.0], "Exp": [np.nan, 70.0, 70.0, 70.0, 70.0, 70.0],
+         "OI": [np.nan, 50.0, 0.0, 0.0, 0.0, 0.0], "Int": [np.nan, 1.0, 1.0, 1.0, 1.0, 1.0],
+         "Dep": [np.nan, 10.0, 10.0, 10.0, 10.0, 10.0], "Net": [np.nan, 15.0, 15.0, 15.0, 15.0, 15.0]},
+        columns=["Q227", "Q127", "Q426", "Q326", "Q226", "Q126"],
+    )
+    quarterly = add_derived_metrics(quarterly, {})
+    assert quarterly.loc["OpEBIT", "Q127"] == 20.0     # OP 30 - Dep 10
+    assert quarterly.loc["PBIT", "Q127"] == 70.0       # unchanged: OP + OI - Dep
+    assert op_ebit_ttm(quarterly) == 80.0              # Q227 empty -> Q127..Q226
+    assert np.isnan(op_ebit_ttm(quarterly.iloc[:, :4]))  # empty + only 3 quarters left -> annual fallback
+    zero_filled = quarterly.copy()
+    zero_filled.loc[["Rev", "Exp", "OI", "Dep", "Net"], "Q326"] = 0.0
+    assert np.isnan(op_ebit_ttm(zero_filled))          # a zero-filled quarter inside the window
 
 
 # --- moat_score -------------------------------------------------------------------
@@ -2946,6 +3019,16 @@ def make_universe_df(companies: list[dict]) -> pd.DataFrame:
             "TotalLiabExEquity Latest (Cr)": company.get("total_liab_ex_equity", 300.0),
             "MagicROC Latest (%)": company.get("magic_roc", 25.0),
             "MagicROCExCash Latest (%)": company.get("magic_roc_ex_cash", 30.0),
+            # Magic Formula inputs (SPEC - Magic Formula inputs.md): operating EBIT
+            # defaults to "pbit" so a fixture that varies "pbit" still varies EBIT.
+            # EV = 1000 + 300 - 200 (cash) = 1100; capital = 500 + 300 = 800.
+            "OpEBIT TTM (Cr)": company.get("op_ebit_ttm", company.get("pbit", 200.0)),
+            "OpEBIT Latest (Cr)": company.get("op_ebit_latest", company.get("pbit", 200.0)),
+            "OpEBIT Basis": company.get("op_ebit_basis", "TTM"),
+            "Borr Latest (Cr)": company.get("borr_latest", 300.0),
+            "NB Latest (Cr)": company.get("nb_latest", 500.0),
+            "WC Latest (Cr)": company.get("wc_latest", 300.0),
+            "Invest Latest (Cr)": company.get("invest_latest", 0.0),
             # Vijay Malik Pro's 3 new scalar checks: comfortably inside their default bars
             # (Tax Payout 20-35%, Interest Coverage >3x, Current Ratio >1.25x).
             "TaxPayoutRatio Latest (%)": company.get("tax_payout_ratio", 27.0),
@@ -3021,10 +3104,15 @@ def test_evaluate_screens_for_company_all_pass():
 
     result = evaluate_screens_for_company(universe, "PASSER", _default_overrides())
 
-    assert len(result) == 33  # SSGR + 7 moats + 4 nalanda + 2 ccp + vijay malik + 9 vm pro + 2 net-net + vantage + 2 magic formula + relative valuation + 2 market share + underestimated
+    assert len(result) == 35  # SSGR + 7 moats + 4 nalanda + 2 nalanda funnel + 2 ccp + vijay malik + 9 vm pro + 2 net-net + vantage + 2 magic formula + relative valuation + 2 market share + underestimated
     is_market_share = result["Filter"].str.startswith("Market Share")
     is_underestimated = result["Filter"] == "Underestimated"
-    is_exempt = is_market_share | is_underestimated
+    # The Nalanda Funnel: the fixture's D/E of 40% fails D1 (default 0.30x),
+    # and a definite fail outranks the missing ownership columns.
+    is_funnel = result["Group"] == "Nalanda Funnel"
+    assert (result.loc[is_funnel, "Passes"] == False).all()  # noqa: E712
+    assert result.loc[is_funnel, "Detail"].str.contains("D/E 0.40x").all()
+    is_exempt = is_market_share | is_underestimated | is_funnel
     assert (result.loc[~is_exempt, "Passes"] == True).all()  # noqa: E712
     assert (result.loc[~is_exempt, "Detail"] == "—").all()
     assert result.loc[is_market_share, "Passes"].isna().all()
@@ -3269,7 +3357,7 @@ def test_evaluate_screens_for_company_symbol_not_in_universe():
 
     result = evaluate_screens_for_company(universe, "NOT_THERE", _default_overrides())
 
-    assert len(result) == 33
+    assert len(result) == 35
     assert result["Passes"].isna().all()
     assert (result["Detail"] == "not in Screens cache — click Refresh on the Screens page").all()
 
@@ -3908,3 +3996,596 @@ def test_pmi_status_no_change():
 
 def test_pmi_status_nan():
     assert pmi_status(float("nan")) == "—"
+
+
+# --- Nalanda Funnel (SPEC - Nalanda's F risk gates (owners and accounts).md) ---
+
+from itertools import product  # noqa: E402
+
+from data_loader import (  # noqa: E402
+    CSCORE_COMPONENTS,
+    NALANDA_FUNNEL_ROCE_FILTERS,
+    NALANDA_FUNNEL_SHOW_OPTIONS,
+    NALANDA_RISK_GATES,
+    compute_universe_screens,
+    cscore_components,
+    cscore_verdict,
+    merge_ownership_data,
+    nalanda_company_summary,
+    nalanda_funnel,
+    nalanda_funnel_counts,
+    nalanda_funnel_table,
+    nalanda_funnel_view_mask,
+)
+from overrides import resolve_overrides  # noqa: E402
+
+
+def _funnel_universe(companies: list[dict]) -> pd.DataFrame:
+    """A universe with ownership and C-score columns already merged. Every
+    company defaults to passing every risk gate: an Indian promoter with 50%,
+    no pledge, no selling, no C-score red flags, D/E 10%, NetWorth 1000,
+    Borr 50 vs Cash 200. Keys: owner/group/diversified/holding/pledge/change,
+    debt_equity, net_worth_y1, borr_y1, cash_latest, sector, cscore (a dict
+    {"C1 Y1": True, ...}), de_years / net_worth_years (10-value lists)."""
+    base = make_universe_df([
+        {
+            "Symbol": c["Symbol"], "Industry": c.get("industry", "Ind X"),
+            "debt_equity": c.get("debt_equity", 10.0), "net_worth_y1": c.get("net_worth_y1", 1000.0),
+            "cash_latest": c.get("cash_latest", 200.0), "sector": c.get("sector", "Sector X"),
+            **({"ROCEExCash": c["roce_ex_cash"]} if "roce_ex_cash" in c else {}),
+        }
+        for c in companies
+    ])
+    for i, c in enumerate(companies):
+        base.loc[i, "Owner type"] = c.get("owner", "Indian promoter")
+        base.loc[i, "Group"] = c.get("group", pd.NA)
+        base.loc[i, "Diversified / holdco"] = c.get("diversified", "N")
+        base.loc[i, "Promoter holding"] = c.get("holding", 50.0)
+        base.loc[i, "Pledged percentage"] = c.get("pledge", 0.0)
+        base.loc[i, "Change in promoter holding"] = c.get("change", 0.0)
+        base.loc[i, "Borr Y1 (Cr)"] = c.get("borr_y1", 50.0)
+        de_years = c.get("de_years", [c.get("debt_equity", 10.0)] * 10)
+        nw_years = c.get("net_worth_years", [c.get("net_worth_y1", 1000.0)] * 10)
+        for y in range(1, 11):
+            base.loc[i, f"DebtEquity Y{y} (%)"] = de_years[y - 1]
+            base.loc[i, f"NetWorth Y{y} (Cr)"] = nw_years[y - 1]
+        flags = c.get("cscore", {})
+        for k in range(1, 4):
+            for comp in CSCORE_COMPONENTS:
+                base.loc[i, f"CScore {comp} Y{k}"] = flags.get(f"{comp} Y{k}", False)
+    for col in ["Owner type", "Group", "Diversified / holdco"] + [
+        f"CScore {comp} Y{k}" for k in range(1, 4) for comp in CSCORE_COMPONENTS
+    ]:
+        base[col] = base[col].astype(object)
+    return base
+
+
+def _gate(universe: pd.DataFrame, key: str, **settings) -> tuple[pd.Series, pd.Series]:
+    funnel = nalanda_funnel(universe, {"roce_filter": None, **settings})
+    return funnel["gates"][key]
+
+
+# merge_ownership_data
+
+def _ownership_sheets(industry: pd.DataFrame | None) -> dict:
+    return {} if industry is None else {"Industry": industry}
+
+
+def test_merge_ownership_data_normal_merge_and_unmatched_symbol():
+    universe = pd.DataFrame({"Symbol": ["AAA", "BBB", "ZZZ"]})
+    industry = pd.DataFrame({
+        "Symbol": ["AAA", "BBB"], "Industry": ["I", "I"],
+        "Owner type": ["Indian promoter", "Government"], "Group": ["Tata", None],
+        "Diversified / holdco": ["N", "Y"], "Promoter holding": [45.0, 0.0],
+        "Pledged percentage": [2.5, 0.0], "Change in promoter holding": [-1.5, 0.0],
+    })
+    result = merge_ownership_data(universe, _ownership_sheets(industry))
+    assert list(result["Symbol"]) == ["AAA", "BBB", "ZZZ"]
+    assert result.loc[0, "Owner type"] == "Indian promoter"
+    assert result.loc[0, "Group"] == "Tata"
+    assert result.loc[1, "Diversified / holdco"] == "Y"
+    assert result.loc[0, "Promoter holding"] == 45.0
+    assert result.loc[0, "Change in promoter holding"] == -1.5
+    assert pd.isna(result.loc[2, "Owner type"]) and pd.isna(result.loc[2, "Promoter holding"])
+    assert "Industry" not in result.columns  # only the six ownership columns are merged
+
+
+def test_merge_ownership_data_missing_sheet_gives_na_columns_and_na_gates():
+    universe = make_universe_df([{"Symbol": "AAA", "Industry": "Ind X"}])
+    result = merge_ownership_data(universe, _ownership_sheets(None))
+    for col in ["Owner type", "Group", "Diversified / holdco", "Promoter holding",
+                "Pledged percentage", "Change in promoter holding"]:
+        assert col in result.columns and result[col].isna().all()
+    funnel = nalanda_funnel(result, {"d1_enabled": False, "o5_enabled": False, "roce_filter": None})
+    for key in ["O1", "O2", "O3", "O4"]:
+        assert pd.isna(funnel["gates"][key][0].iloc[0])
+    assert pd.isna(funnel["risk"].iloc[0])
+
+
+def test_merge_ownership_data_missing_single_column():
+    universe = pd.DataFrame({"Symbol": ["AAA"]})
+    industry = pd.DataFrame({"Symbol": ["AAA"], "Owner type": ["Indian promoter"], "Promoter holding": [40.0]})
+    result = merge_ownership_data(universe, _ownership_sheets(industry))
+    assert result["Pledged percentage"].isna().all()
+    assert result.loc[0, "Promoter holding"] == 40.0
+    passes, detail = _gate(result, "O3")
+    assert pd.isna(passes.iloc[0]) and detail.iloc[0] == "pledged percentage missing"
+
+
+def test_merge_ownership_data_strips_and_matches_case_insensitively():
+    universe = pd.DataFrame({"Symbol": ["A", "B", "C", "D", "E"]})
+    industry = pd.DataFrame({
+        "Symbol": ["A", "B", "C", "D", "E"],
+        "Owner type": ["  government ", "indian PROMOTER", "MNC Subsidiary", "Trust", "   "],
+        "Diversified / holdco": [" y ", "n", "Y", "", None],
+        "Group": [" Tata ", "", None, "x", "y"],
+    })
+    result = merge_ownership_data(universe, _ownership_sheets(industry))
+    assert list(result["Owner type"][:4]) == ["Government", "Indian promoter", "MNC subsidiary", "Trust"]
+    assert pd.isna(result.loc[4, "Owner type"])
+    assert list(result["Diversified / holdco"][:3]) == ["Y", "N", "Y"]
+    assert pd.isna(result.loc[3, "Diversified / holdco"]) and pd.isna(result.loc[4, "Diversified / holdco"])
+    assert result.loc[0, "Group"] == "Tata" and pd.isna(result.loc[1, "Group"])
+
+
+def test_merge_ownership_data_coerces_non_numeric_values():
+    universe = pd.DataFrame({"Symbol": ["A", "B", "C"]})
+    industry = pd.DataFrame({
+        "Symbol": ["A", "B", "C"],
+        "Promoter holding": [" 45.5 ", "abc", 30],
+        "Pledged percentage": ["-", "2", None],
+        "Change in promoter holding": ["-1.25", "n/a", 0],
+    })
+    result = merge_ownership_data(universe, _ownership_sheets(industry))
+    assert result.loc[0, "Promoter holding"] == 45.5
+    assert pd.isna(result.loc[1, "Promoter holding"])
+    assert pd.isna(result.loc[0, "Pledged percentage"]) and result.loc[1, "Pledged percentage"] == 2.0
+    assert result.loc[0, "Change in promoter holding"] == -1.25 and pd.isna(result.loc[1, "Change in promoter holding"])
+
+
+# O1
+
+def test_o1_each_reason_on_and_off():
+    universe = _funnel_universe([
+        {"Symbol": "GOV", "owner": "Government"},
+        {"Symbol": "MNC", "owner": "MNC subsidiary"},
+        {"Symbol": "HOLD", "diversified": "Y"},
+        {"Symbol": "OK"},
+    ])
+    passes, detail = _gate(universe, "O1")
+    assert list(passes) == [False, False, False, True]
+    assert list(detail[:3]) == ["Government", "MNC subsidiary", "Diversified / holdco"]
+
+    assert list(_gate(universe, "O1", o1_government=False)[0]) == [True, False, False, True]
+    assert list(_gate(universe, "O1", o1_mnc=False)[0]) == [False, True, False, True]
+    assert list(_gate(universe, "O1", o1_diversified=False)[0]) == [False, False, True, True]
+
+
+def test_o1_records_every_reason_that_triggered():
+    universe = _funnel_universe([{"Symbol": "GOVHOLD", "owner": "Government", "diversified": "Y"}])
+    passes, detail = _gate(universe, "O1")
+    assert passes.iloc[0] is False
+    assert detail.iloc[0] == "Government; Diversified / holdco"
+
+
+def test_o1_unknown_or_blank_owner_type_is_na():
+    universe = _funnel_universe([{"Symbol": "UNK", "owner": "Trust"}, {"Symbol": "BLANK", "owner": pd.NA}])
+    passes, detail = _gate(universe, "O1")
+    assert passes.isna().all()
+    assert detail.iloc[0] == "unknown owner type 'Trust'"
+    assert detail.iloc[1] == "owner type missing"
+
+
+# O2-O4
+
+def test_o2_not_applicable_owner_types_pass():
+    universe = _funnel_universe([
+        {"Symbol": "NOPROM", "owner": "No promoter", "holding": 0.0},
+        {"Symbol": "PE", "owner": "PE / financial investor", "holding": 10.0},
+        {"Symbol": "GOV", "owner": "Government", "holding": 5.0},
+    ])
+    passes, detail = _gate(universe, "O2")
+    assert (passes == True).all()  # noqa: E712
+    assert detail.str.startswith("n/a").all()
+
+
+def test_o2_boundary_and_missing():
+    universe = _funnel_universe([
+        {"Symbol": "EXACT", "holding": 26.0},
+        {"Symbol": "BELOW", "holding": 25.99},
+        {"Symbol": "FOREIGN", "owner": "Foreign promoter (non-MNC)", "holding": 20.0},
+        {"Symbol": "MISSING", "holding": np.nan},
+    ])
+    passes, detail = _gate(universe, "O2")
+    assert passes.iloc[0] is True
+    assert passes.iloc[1] is False and detail.iloc[1].startswith("Promoter holding 26.0%")
+    assert passes.iloc[2] is False  # non-MNC foreign promoters are tested too
+    assert pd.isna(passes.iloc[3])
+
+
+def test_o3_pledging_boundary_not_applicable_and_missing():
+    universe = _funnel_universe([
+        {"Symbol": "EXACT", "pledge": 5.0},
+        {"Symbol": "ABOVE", "pledge": 18.0},
+        {"Symbol": "NOPROM", "owner": "No promoter", "holding": 0.0, "pledge": np.nan},
+        {"Symbol": "MISSING", "pledge": np.nan},
+        {"Symbol": "NOHOLD", "holding": np.nan},
+    ])
+    passes, detail = _gate(universe, "O3")
+    assert passes.iloc[0] is True
+    assert passes.iloc[1] is False and detail.iloc[1] == "Pledge 18.0%"
+    assert passes.iloc[2] is True and detail.iloc[2] == "n/a (no promoter holding)"
+    assert pd.isna(passes.iloc[3]) and pd.isna(passes.iloc[4])
+
+
+def test_o4_selling_boundary_not_applicable_and_missing():
+    universe = _funnel_universe([
+        {"Symbol": "EXACT", "change": -5.0},
+        {"Symbol": "SOLD", "change": -5.01},
+        {"Symbol": "BOUGHT", "change": 3.0},
+        {"Symbol": "NOPROM", "owner": "No promoter", "holding": 0.0, "change": -20.0},
+        {"Symbol": "MISSING", "change": np.nan},
+    ])
+    passes, detail = _gate(universe, "O4")
+    assert list(passes[:4]) == [True, False, True, True]
+    assert detail.iloc[1] == "Promoter selling -5.0pp"
+    assert pd.isna(passes.iloc[4])
+
+
+# C-score components
+
+def _cscore_tables(is_values: dict, bs_values: dict, periods=("26", "25"), bs_periods=None):
+    is_table = pd.DataFrame(is_values, index=list(periods)).T
+    bs_table = pd.DataFrame(bs_values, index=list(bs_periods or periods)).T
+    return is_table, bs_table
+
+
+_FLAT_IS = {"Rev": [1000.0, 1000.0], "Exp": [800.0, 800.0], "Net": [100.0, 100.0], "Dep": [50.0, 50.0]}
+_FLAT_BS = {
+    "CFO": [120.0, 120.0], "Rec": [100.0, 100.0], "Inv": [80.0, 80.0], "OA": [400.0, 400.0],
+    "Cash": [50.0, 50.0], "NB": [500.0, 500.0], "WIP": [0.0, 0.0], "Invest": [0.0, 0.0],
+}
+
+
+def _components(is_changes=None, bs_changes=None, bs_periods=None, bs_base=None):
+    is_values = {k: list(v) for k, v in _FLAT_IS.items()}
+    bs_values = {k: list(v) for k, v in (bs_base or _FLAT_BS).items()}
+    for k, v in (is_changes or {}).items():
+        is_values[k] = v
+    for k, v in (bs_changes or {}).items():
+        bs_values[k] = v
+    is_table, bs_table = _cscore_tables(is_values, bs_values, bs_periods=bs_periods)
+    return cscore_components(is_table, bs_table)
+
+
+def test_cscore_flat_company_has_no_red_flags():
+    result = _components()
+    assert list(result.index) == CSCORE_COMPONENTS
+    assert all(result.loc[c, "26"] is False for c in CSCORE_COMPONENTS)
+    assert result["25"].isna().all()  # oldest year: nothing to compare against
+
+
+@pytest.mark.parametrize("component, is_changes, bs_changes", [
+    ("C1", {"Net": [130.0, 100.0]}, {}),                       # Net - CFO: 10 vs -20
+    ("C2", {}, {"Rec": [150.0, 100.0]}),                       # receivable days up
+    ("C3", {}, {"Inv": [120.0, 80.0]}),                        # inventory days up
+    ("C4", {}, {"OA": [500.0, 400.0]}),                        # other current assets up
+    ("C5", {"Dep": [40.0, 50.0]}, {}),                         # depreciation / NB down
+    ("C6", {}, {"NB": [600.0, 500.0], "OA": [400.0, 400.0]}),  # TA 1000 vs 900: +11%
+])
+def test_cscore_each_component_flag_present(component, is_changes, bs_changes):
+    result = _components(is_changes, bs_changes)
+    assert result.loc[component, "26"] is True
+
+
+@pytest.mark.parametrize("component, is_changes, bs_changes", [
+    ("C1", {"Net": [90.0, 100.0]}, {}),
+    ("C2", {}, {"Rec": [90.0, 100.0]}),
+    ("C3", {}, {"Inv": [70.0, 80.0]}),
+    ("C4", {}, {"OA": [380.0, 400.0]}),
+    ("C5", {"Dep": [60.0, 50.0]}, {}),
+    ("C6", {}, {"NB": [540.0, 500.0]}),  # TA 940 vs 900: +4.4%, under 10%
+])
+def test_cscore_each_component_flag_absent(component, is_changes, bs_changes):
+    result = _components(is_changes, bs_changes)
+    assert result.loc[component, "26"] is False
+
+
+@pytest.mark.parametrize("component, is_changes, bs_changes", [
+    ("C1", {"Net": [np.nan, 100.0]}, {}),       # missing input
+    ("C2", {"Rev": [0.0, 1000.0]}, {}),         # zero revenue
+    ("C3", {"Exp": [800.0, 0.0]}, {}),          # zero expenses in the prior year
+    ("C4", {"Rev": [-5.0, 1000.0]}, {}),        # negative revenue
+    ("C5", {}, {"NB": [0.0, 500.0]}),           # zero net block
+    ("C6", {}, {"NB": [500.0, -400.0], "OA": [400.0, 0.0]}),  # prior TA <= 0
+])
+def test_cscore_each_component_na_from_bad_denominator_or_missing(component, is_changes, bs_changes):
+    result = _components(is_changes, bs_changes)
+    assert pd.isna(result.loc[component, "26"])
+
+
+def test_cscore_zero_receivables_and_inventory_are_real_zeros():
+    result = _components(bs_changes={"Rec": [0.0, 0.0], "Inv": [0.0, 0.0]})
+    assert result.loc["C2", "26"] is False and result.loc["C3", "26"] is False
+
+
+def test_cscore_front_loaded_h1_bs_column_does_not_shift_the_series():
+    # A "27H1" BS column with wild values in front: every component must
+    # still compare FY26 with FY25, exactly as without it.
+    with_h1 = {k: [v[0] * 7 + 13, *v] for k, v in _FLAT_BS.items()}
+    with_h1["Rec"] = [999.0, 150.0, 100.0]  # FY26 receivables up -> C2 flags
+    with_h1["CFO"] = [5.0, 120.0, 120.0]
+    result = _components(bs_periods=("27H1", "26", "25"), bs_base=with_h1)
+    assert list(result.columns) == ["26", "25"]
+    assert result.loc["C2", "26"] is True
+    assert result.loc["C1", "26"] is False  # the H1 CFO (5) was not used
+    assert all(result.loc[c, "26"] is False for c in ["C3", "C4", "C5", "C6"])
+
+
+def test_build_universe_cache_stores_cscore_flags_as_nullable_boolean():
+    years = ["26", "25", "24"]
+    sheets = {
+        "Industry": pd.DataFrame({
+            "Symbol": ["CCC"], "Basic Industry": ["B"], "Industry": ["I"], "Sector": ["S"],
+            "Macro-economic Sector": ["M"],
+        }),
+        "Quarter": make_wide_sheet("CCC", {"Rev": [50.0] * 4, "Exp": [30.0] * 4, "OI": [0.0] * 4,
+                                           "Int": [0.0] * 4, "Dep": [2.0] * 4, "Net": [5.0] * 4},
+                                   ["Q127", "Q426", "Q326", "Q226"]),
+        "IS": make_wide_sheet("CCC", {"Rev": [1000.0] * 3, "Exp": [800.0] * 3, "OI": [0.0] * 3, "Int": [0.0] * 3,
+                                      "Dep": [50.0] * 3, "Net": [100.0] * 3, "Div": [0.0] * 3}, years),
+        "BS": make_wide_sheet("CCC", {"Rec": [150.0, 100.0, 100.0], "Inv": [80.0] * 3, "OA": [400.0] * 3,
+                                      "Cash": [50.0] * 3, "NB": [500.0] * 3, "WIP": [0.0] * 3,
+                                      "Invest": [0.0] * 3, "CFO": [120.0] * 3, "NOS": [10.0] * 3,
+                                      "Eq": [100.0] * 3, "Res": [400.0] * 3, "Borr": [0.0] * 3,
+                                      "OL": [0.0] * 3}, years),
+    }
+    result = build_universe_cache(sheets)
+    assert str(result["CScore C2 Y1"].dtype) == "boolean"
+    assert result.loc[0, "CScore C2 Y1"] == True  # noqa: E712
+    assert result.loc[0, "CScore C2 Y2"] == False  # noqa: E712
+    assert pd.isna(result.loc[0, "CScore C2 Y3"])  # FY24 has no FY23 to compare with
+    assert result.loc[0, "NetWorth Y3 (Cr)"] == 500.0
+
+
+# O5 verdict
+
+@pytest.mark.parametrize("years_state", list(product(["F", "ok", "U"], repeat=3)))
+def test_o5_verdict_every_flagged_unknown_combination(years_state):
+    score = {"F": 5, "ok": 1, "U": pd.NA}
+    scores = pd.DataFrame({f"C-score Y{k}": pd.array([score[s]], dtype="Int64") for k, s in enumerate(years_state, 1)})
+    verdict = cscore_verdict(scores, cutoff=4, min_flagged=2, years=3).iloc[0]
+    flagged, unknown = years_state.count("F"), years_state.count("U")
+    if flagged >= 2:
+        assert verdict is False
+    elif flagged + unknown < 2:
+        assert verdict is True
+    else:
+        assert pd.isna(verdict)
+
+
+def test_o5_c6_toggle_changes_score_and_cutoff():
+    # C1-C3 and C6 flagged in Y1 and Y2: 3 of 5 without C6, 4 of 6 with it.
+    flags = {f"{c} Y{k}": True for c in ["C1", "C2", "C3", "C6"] for k in [1, 2]}
+    universe = _funnel_universe([{"Symbol": "AAA", "cscore": flags}])
+    assert _gate(universe, "O5")[0].iloc[0] is True                                  # 3 < 4
+    assert _gate(universe, "O5", o5_use_c6=True, o5_cutoff=5)[0].iloc[0] is True     # 4 < 5
+    passes, detail = _gate(universe, "O5", o5_use_c6=True, o5_cutoff=4)
+    assert passes.iloc[0] is False and "Y1 4, Y2 4, Y3 0" in detail.iloc[0]
+    scores = nalanda_funnel(universe, {"o5_use_c6": True})["cscore_scores"]
+    assert list(scores.iloc[0]) == [4, 4, 0]
+
+
+def test_o5_financial_sector_is_not_applicable():
+    flags = {f"{c} Y{k}": True for c in CSCORE_COMPONENTS for k in [1, 2, 3]}
+    universe = _funnel_universe([{"Symbol": "BANK", "sector": "Financial Services", "cscore": flags}])
+    passes, detail = _gate(universe, "O5")
+    assert passes.iloc[0] is True and detail.iloc[0] == "n/a (financial)"
+
+
+def test_o5_missing_cache_columns_give_na():
+    universe = make_universe_df([{"Symbol": "AAA", "Industry": "Ind X"}])  # no CScore columns at all
+    assert pd.isna(_gate(universe, "O5")[0].iloc[0])
+
+
+# D1
+
+def test_d1_financial_is_not_applicable():
+    universe = _funnel_universe([{"Symbol": "BANK", "sector": "Financial Services", "debt_equity": 900.0}])
+    passes, detail = _gate(universe, "D1")
+    assert passes.iloc[0] is True and detail.iloc[0] == "n/a (financial)"
+
+
+@pytest.mark.parametrize("mode", ["D/E", "Net cash"])
+def test_d1_negative_net_worth_fails_in_both_modes(mode):
+    universe = _funnel_universe([{"Symbol": "NEG", "net_worth_y1": -10.0, "debt_equity": -50.0, "borr_y1": 0.0}])
+    passes, detail = _gate(universe, "D1", d1_mode=mode)
+    assert passes.iloc[0] is False and detail.iloc[0] == "Net worth ≤ 0"
+
+
+def test_d1_de_exactly_at_threshold_passes():
+    universe = _funnel_universe([{"Symbol": "EXACT", "debt_equity": 30.0}, {"Symbol": "OVER", "debt_equity": 30.01}])
+    passes, detail = _gate(universe, "D1")
+    assert list(passes) == [True, False]
+    assert detail.iloc[1] == "D/E 0.30x (> 0.30x)"
+
+
+def test_d1_net_cash_mode_borrowings_equal_to_cash_passes():
+    universe = _funnel_universe([
+        {"Symbol": "EQUAL", "borr_y1": 200.0, "cash_latest": 200.0, "debt_equity": 300.0},
+        {"Symbol": "MORE", "borr_y1": 201.0, "cash_latest": 200.0, "debt_equity": 0.0},
+    ])
+    passes, _ = _gate(universe, "D1", d1_mode="Net cash")
+    assert list(passes) == [True, False]
+
+
+def test_d1_every_year_fails_a_bad_year_inside_n_and_ignores_years_outside():
+    inside = [10.0, 10.0, 50.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0]   # Y3 bad
+    outside = [10.0] * 5 + [90.0] * 5                                       # Y6-Y10 bad
+    neg_nw = [1000.0, 1000.0, 1000.0, -5.0] + [1000.0] * 6                  # Y4 net worth <= 0
+    universe = _funnel_universe([
+        {"Symbol": "INSIDE", "de_years": inside},
+        {"Symbol": "OUTSIDE", "de_years": outside},
+        {"Symbol": "NEGNW", "net_worth_years": neg_nw},
+    ])
+    assert list(_gate(universe, "D1")[0]) == [True, True, True]  # toggle off: latest year only
+    passes, detail = _gate(universe, "D1", d1_every_year=True, d1_every_year_n=5)
+    assert list(passes) == [False, True, False]
+    assert detail.iloc[0].endswith("in Y3") and detail.iloc[2].endswith("in Y4")
+
+
+# Combining the gates
+
+def test_risk_gates_and_combination_across_all_six_including_a_disabled_gate():
+    universe = _funnel_universe([
+        {"Symbol": "CLEAN"},
+        {"Symbol": "PLEDGED", "pledge": 40.0},
+        {"Symbol": "UNKNOWN", "owner": "Trust"},
+        {"Symbol": "UNKNOWN_AND_DEBT", "owner": "Trust", "debt_equity": 90.0},
+    ])
+    funnel = nalanda_funnel(universe, {"roce_filter": None})
+    assert funnel["risk"].iloc[0] is True
+    assert funnel["risk"].iloc[1] is False
+    assert pd.isna(funnel["risk"].iloc[2])         # NA with no definite fail elsewhere
+    assert funnel["risk"].iloc[3] is False         # a definite fail beats NA
+    assert funnel["failed_because"].iloc[1] == "Pledge 40.0%"
+    assert funnel["failed_because"].iloc[2] == "not enough data: O1, O2"
+    assert funnel["failed_because"].iloc[3] == "D/E 0.90x (> 0.30x)"
+
+    off = nalanda_funnel(universe, {"roce_filter": None, "o3_enabled": False})
+    assert off["risk"].iloc[1] is True
+    assert (off["gates"]["O3"][0] == True).all()  # noqa: E712 (disabled = True for everyone)
+    assert len(NALANDA_RISK_GATES) == 6
+
+
+# Funnel
+
+def _funnel_mix() -> pd.DataFrame:
+    return _funnel_universe([
+        {"Symbol": "BOTH"},                                              # passes everything
+        {"Symbol": "RISKY", "owner": "Government"},                      # fails risk gates
+        {"Symbol": "WEAKROCE", "roce_ex_cash": [35.0] * 9 + [12.0]},     # one bad ROCE ex-cash year
+        {"Symbol": "LOWROCE", "roce_ex_cash": [15.0] * 10},              # fails every-year and median
+        {"Symbol": "NODATA", "owner": pd.NA},                            # risk gates NA
+    ])
+
+
+@pytest.mark.parametrize("roce_filter", NALANDA_FUNNEL_ROCE_FILTERS)
+def test_funnel_final_is_risk_and_roce_for_each_filter(roce_filter):
+    universe = _funnel_mix()
+    funnel = nalanda_funnel(universe, {"roce_filter": roce_filter})
+    if roce_filter is None:
+        assert funnel["roce"] is None
+        assert funnel["final"].equals(funnel["risk"])
+    else:
+        assert funnel["final"].equals(and_tri_state(funnel["risk"], funnel["roce"]))
+        config = MOAT_METRIC_CONFIG[roce_filter]
+        expected = metric_moat_passes(
+            universe, config["row"], pd.Series(config["default"], index=universe.index),
+            config["direction"], config["consistency"],
+        )
+        assert funnel["roce"].equals(expected)
+
+
+def test_funnel_known_outcomes_and_failed_because_text():
+    funnel = nalanda_funnel(_funnel_mix(), {})  # default: Nalanda's F (10Y) > 20%
+    assert list(funnel["final"][:4]) == [True, False, False, False]
+    assert funnel["failed_because"].iloc[1] == "Government"
+    assert funnel["failed_because"].iloc[2] == "ROCE ex-cash not above 20% in 1/10 yrs (low 12.0%)"
+    median = nalanda_funnel(_funnel_mix(), {"roce_filter": "NalandaFMedian"})
+    assert median["final"].iloc[2] is True  # one bad year doesn't move the median
+    assert median["failed_because"].iloc[3] == "ROCE ex-cash median 15.0%"
+
+
+def test_funnel_counts_add_up():
+    funnel = nalanda_funnel(_funnel_mix(), {})
+    counts = nalanda_funnel_counts(funnel)
+    assert counts["total"] == 5
+    assert counts["risk_pass"] + counts["risk_fail"] + counts["risk_unknown"] == counts["total"]
+    assert counts["final_pass"] <= counts["risk_pass"]
+    assert counts == {**counts, "risk_pass": 3, "risk_fail": 1, "risk_unknown": 1, "final_pass": 1}
+    assert counts["gate_fails"]["O1"] == 1 and sum(counts["gate_fails"].values()) == 1
+
+
+def test_funnel_view_masks_and_table():
+    universe = _funnel_mix()
+    funnel = nalanda_funnel(universe, {})
+    symbols = {show: list(universe.loc[nalanda_funnel_view_mask(funnel, show), "Symbol"])
+               for show in NALANDA_FUNNEL_SHOW_OPTIONS}
+    assert symbols["Final list"] == ["BOTH"]
+    assert symbols["Failed risk gates"] == ["RISKY"]
+    assert symbols["Passed risk gates, failed ROCE"] == ["WEAKROCE", "LOWROCE"]
+    assert symbols["Not enough data"] == ["NODATA"]
+    assert len(symbols["All"]) == 5
+
+    table = nalanda_funnel_table(universe, funnel)
+    for col in ["Symbol", "Industry", "Owner type", "Group", "Promoter holding", "Pledged percentage",
+                "Change in promoter holding", "C-score Y1", "C-score Y2", "C-score Y3",
+                "O1 Unaligned owner", "D1 Debt", "Risk gates passed", "Nalanda's F (10Y)",
+                "Nalanda's F (10Y) – lowest year (%)", "ROCEExCash Y10 (%)", "Final", "Failed because"]:
+        assert col in table.columns
+    assert table.loc[2, "Nalanda's F (10Y) – lowest year (%)"] == 12.0
+
+
+def test_funnel_threshold_is_independent_of_the_nalanda_f_tab():
+    universe = _funnel_universe([{"Symbol": "AAA"}])  # ROCEExCash 35% every year
+    base_state = {"NalandaFAllYears_use_industry_saved": False}
+
+    tab_strict = resolve_overrides({**base_state, "NalandaFAllYears_manual_saved": 50,
+                                    "nalanda_funnel_NalandaFAllYears_manual_saved": 10})
+    shared = compute_universe_screens(universe, tab_strict)
+    assert shared["moat"]["NalandaFAllYears"][1].iloc[0] is False  # tab: 35 is not above 50
+    assert shared["nalanda_funnel"]["roce"].iloc[0] is True        # funnel: 35 is above 10
+    assert tab_strict["NalandaFAllYears"]["manual"] == 50
+
+    funnel_strict = resolve_overrides({**base_state, "NalandaFAllYears_manual_saved": 10,
+                                       "nalanda_funnel_NalandaFAllYears_manual_saved": 50})
+    shared = compute_universe_screens(universe, funnel_strict)
+    assert shared["moat"]["NalandaFAllYears"][1].iloc[0] is True
+    assert shared["nalanda_funnel"]["roce"].iloc[0] is False
+    assert funnel_strict["NalandaFAllYears"]["manual"] == 10
+    assert funnel_strict["nalanda_funnel"]["roce_threshold"] == 50
+
+
+def test_resolve_overrides_nalanda_funnel_defaults_and_saved_values():
+    defaults = resolve_overrides({})["nalanda_funnel"]
+    assert defaults["roce_filter"] == "NalandaFAllYears" and defaults["roce_threshold"] == 20
+    assert defaults["o2_min_holding"] == 26.0 and defaults["d1_mode"] == "D/E"
+    custom = resolve_overrides({
+        "nalanda_funnel_roce_filter_saved": None, "nalanda_funnel_o3_max_pledge_saved": 12.0,
+    })["nalanda_funnel"]
+    assert custom["roce_filter"] is None and custom["roce_threshold"] is None
+    assert custom["o3_max_pledge"] == 12.0
+
+
+def test_evaluate_screens_and_company_summary_report_the_funnel():
+    universe = _funnel_mix()
+    result = evaluate_screens_for_company(universe, "RISKY", {})
+    rows = result.set_index("Filter")
+    assert rows.loc["Nalanda Risk Gates", "Passes"] is False and rows.loc["Nalanda Risk Gates", "Detail"] == "Government"
+    assert rows.loc["Nalanda Final", "Group"] == "Nalanda Funnel"
+    assert rows.loc["Nalanda's F (10Y)", "Group"] == "Nalanda's F"  # the four Nalanda's F rows stay
+
+    summary = nalanda_company_summary(universe, "RISKY", {})
+    assert summary["Owner type"] == "Government" and summary["risk"] is False
+    assert summary["failed_because"] == "Government" and summary["C-score Y1"] == 0
+    assert nalanda_company_summary(universe, "NOT_THERE", {}) is None
+
+
+def test_evaluate_screens_for_company_magic_formula_explains_new_exclusions():
+    universe = make_universe_df([
+        {"Symbol": "BANKCO", "Industry": "Banks", "sector": "Financial Services"},
+        {"Symbol": "CASHCO", "Industry": "Ind X", "cash_latest": 5000.0},
+        {"Symbol": "LOSSCO", "Industry": "Ind X", "pbit": -10.0},
+    ])
+    overrides = _default_overrides()
+    overrides["magic_formula"] = {"min_market_cap": 0.0}
+    details = {}
+    for symbol in ["BANKCO", "CASHCO", "LOSSCO"]:
+        result = evaluate_screens_for_company(universe, symbol, overrides)
+        row = result[result["Filter"] == "Magic Formula – Ex Cash"].iloc[0]
+        assert pd.isna(row["Passes"])
+        details[symbol] = row["Detail"]
+    assert "Financial Services sector" in details["BANKCO"]
+    assert "net cash exceeds market cap" in details["CASHCO"]
+    assert "operating EBIT" in details["LOSSCO"]
