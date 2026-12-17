@@ -71,7 +71,10 @@ from data_loader import (
     PORTFOLIO_VIEW_COLUMNS,
     portfolio_fundamentals,
     portfolio_industry_exposure,
-    portfolio_weighted_pe,
+    portfolio_earnings_pe,
+    portfolio_gain_split,
+    portfolio_size_band,
+    portfolio_size_summary,
     minimum_variance_weights,
     optimal_shrinkage_intensity,
     relative_valuation_passes,
@@ -688,50 +691,6 @@ def test_portfolio_view_pe_nan_when_no_market_sheet():
     result = portfolio_view(sheets)
 
     assert pd.isna(result.iloc[0]["PE"])
-
-
-# --- portfolio_weighted_pe ---------------------------------------------------------
-
-def test_portfolio_weighted_pe_matches_hand_computed_value():
-    holdings = pd.DataFrame({
-        "Current Value": [1200.0, 800.0],  # weights 60% / 40%
-        "PE": [20.0, 40.0],
-    })
-
-    result = portfolio_weighted_pe(holdings)
-
-    assert result == pytest.approx(0.6 * 20.0 + 0.4 * 40.0)  # 28.0
-
-
-def test_portfolio_weighted_pe_excludes_missing_pe_and_renormalizes():
-    holdings = pd.DataFrame({
-        "Current Value": [1200.0, 800.0],
-        "PE": [20.0, float("nan")],
-    })
-
-    result = portfolio_weighted_pe(holdings)
-
-    assert result == pytest.approx(20.0)  # BBB excluded entirely, not treated as 0
-
-
-def test_portfolio_weighted_pe_excludes_non_positive_pe():
-    holdings = pd.DataFrame({
-        "Current Value": [1200.0, 800.0],
-        "PE": [20.0, -5.0],
-    })
-
-    result = portfolio_weighted_pe(holdings)
-
-    assert result == pytest.approx(20.0)
-
-
-def test_portfolio_weighted_pe_nan_when_no_usable_pe():
-    holdings = pd.DataFrame({
-        "Current Value": [1200.0, 800.0],
-        "PE": [float("nan"), float("nan")],
-    })
-
-    assert pd.isna(portfolio_weighted_pe(holdings))
 
 
 # --- portfolio_industry_exposure ---------------------------------------------------
@@ -4589,3 +4548,73 @@ def test_evaluate_screens_for_company_magic_formula_explains_new_exclusions():
     assert "Financial Services sector" in details["BANKCO"]
     assert "net cash exceeds market cap" in details["CASHCO"]
     assert "operating EBIT" in details["LOSSCO"]
+
+
+# --- Portfolio holdings redesign: rupee formats, earnings PE, gain split, size bands ---
+
+from tables import inr, inr_short  # noqa: E402
+
+
+def _holdings(rows):
+    return pd.DataFrame(rows, columns=["Symbol", "Invested", "Current Value", "Gain/Loss"])
+
+
+@pytest.mark.parametrize("value, plain, signed", [
+    (0, "₹0", "₹0"), (-0.3, "₹0", "₹0"), (999, "₹999", "+₹999"), (1000, "₹1,000", "+₹1,000"),
+    (123456, "₹1,23,456", "+₹1,23,456"), (12345678, "₹1,23,45,678", "+₹1,23,45,678"),
+    (-1997.45, "−₹1,997", "−₹1,997"), (float("nan"), "—", "—"),
+])
+def test_inr_groups_in_lakhs_and_crores(value, plain, signed):
+    assert inr(value) == plain
+    assert inr(value, signed=True) == signed
+
+
+def test_inr_short_picks_the_unit():
+    assert inr_short(99_999) == "₹99,999"
+    assert inr_short(100_000) == "₹1.00 L"
+    assert inr_short(5_500_000) == "₹55.00 L"
+    assert inr_short(9_999_999) == "₹1.00 Cr"  # never "₹100.00 L"
+    assert inr_short(-250_000, signed=True) == "−₹2.50 L"
+
+
+def test_earnings_pe_is_value_over_earnings_and_skips_loss_makers():
+    holdings = pd.DataFrame({"Current Value": [1200.0, 800.0, 500.0], "PE": [20.0, 40.0, 0.0]})
+    pe, used, coverage = portfolio_earnings_pe(holdings)
+    assert pe == pytest.approx(2000 / (60 + 20))  # 25.0, not the weighted average 28.0
+    assert (used, coverage) == (2, pytest.approx(80.0))
+
+
+def test_earnings_pe_no_usable_pe_is_nan():
+    pe, used, coverage = portfolio_earnings_pe(pd.DataFrame({"Current Value": [100.0], "PE": [float("nan")]}))
+    assert pd.isna(pe) and used == 0 and coverage == 0
+
+
+def test_gain_split_drivers_come_from_gain_not_size():
+    # C is the smallest holding but the second-biggest gain, so it must be a driver.
+    h = _holdings([["A", 100, 500, 400], ["B", 290, 300, 10], ["C", 20, 100, 80], ["D", 90, 100, 10]])
+    split = portfolio_gain_split(h, drivers=2, top=3)
+    assert split["Group"].tolist() == ["A", "C", "Rest of top 3", "Other 1"]
+    assert split["Holdings"].tolist() == [1, 1, 1, 1]
+    assert split["Value share (%)"].tolist() == pytest.approx([50, 10, 30, 10])
+    assert split["Gain share (%)"].tolist() == pytest.approx([80, 16, 2, 2])
+
+
+def test_gain_split_net_loss_has_no_gain_share():
+    h = _holdings([["A", 600, 500, -100], ["B", 90, 100, 10]])
+    split = portfolio_gain_split(h)
+    assert split["Group"].tolist() == ["B", "Rest of top 10"]
+    assert split["Gain share (%)"].isna().all()
+
+
+def test_size_bands_and_summary():
+    h = _holdings([["A", 400, 600, 200], ["B", 400, 300, -100], ["C", 90, 95, 5], ["D", 10, 5, -5]])
+    assert portfolio_size_band(h, top=2).tolist() == ["Top 10", "Top 10", "1% and above", "Under 1%"]
+    summary = portfolio_size_summary(h, top=2).set_index("Size")
+    assert summary["Holdings"].tolist() == [2, 1, 1]
+    assert summary["Value share (%)"].tolist() == pytest.approx([90, 9.5, 0.5])
+    assert summary["Gain share (%)"].tolist() == pytest.approx([100, 5, -5])
+    assert summary.loc["Top 10", "Gain (%)"] == pytest.approx(12.5)
+
+
+def test_size_summary_drops_empty_bands():
+    assert portfolio_size_summary(_holdings([["A", 1, 2, 1]]))["Size"].tolist() == ["Top 10"]

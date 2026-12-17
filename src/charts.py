@@ -1,8 +1,10 @@
+import html
+
 import altair as alt
 import pandas as pd
 import streamlit as st
 
-from tables import STATUS_CRITICAL, STATUS_GOOD, STATUS_MUTED
+from tables import STATUS_CRITICAL, STATUS_GOOD, STATUS_MUTED, inr_short
 
 CHART_HEIGHT = 280
 SERIES_COLOR_SCHEME = "set2"
@@ -783,3 +785,48 @@ def render_phase_timeline(
     dots = base.mark_text(fontSize=11, dx=14, dy=-4).encode(text="Dot:N", color=marker_color)
     chart = alt.layer(cells, arrows, cyclical, dots).properties(height=height)
     return st.altair_chart(chart, use_container_width=True, on_select="rerun", selection_mode=["pick"], key=key)
+
+
+SPLIT_DRIVER_COLORS = ["#C2410C", "#1E3A5F", "#3E7CB1"]
+SPLIT_GROUP_COLORS = {"top": "#9DB4C8", "other": "#DCE4EA"}
+
+
+def render_gain_split_chart(split):
+    """Two stacked 100% bars (share of value, share of gain) over a legend row."""
+    if split.empty or split["Value share (%)"].isna().all():
+        st.caption("Not enough data")
+        return
+    groups = split["Group"].tolist()
+    colors = [SPLIT_GROUP_COLORS.get(kind) or SPLIT_DRIVER_COLORS[i] for i, kind in enumerate(split["Kind"])]
+    show_gain = bool(split["Gain share (%)"].ge(0).all())  # a group with a net loss can't be a slice of a bar
+    measures = {"Value share (%)": "Share of value"}
+    if show_gain:
+        measures["Gain share (%)"] = "Share of gain"
+    frame = split.assign(Order=range(len(split))).melt(
+        id_vars=["Group", "Holdings", "Order"], value_vars=list(measures), var_name="Measure", value_name="Share (%)"
+    )
+    frame["Measure"] = frame["Measure"].map(measures)
+    chart = (
+        alt.Chart(frame)
+        .mark_bar(stroke="white", strokeWidth=2, size=30)
+        .encode(
+            x=alt.X("Share (%):Q", stack="zero", scale=alt.Scale(domain=[0, 100], clamp=True), axis=None),
+            y=alt.Y(
+                "Measure:N", sort=list(measures.values()), title=None,
+                axis=alt.Axis(ticks=False, domain=False, labelFontSize=14, labelPadding=12),
+            ),
+            color=alt.Color("Group:N", sort=groups, scale=alt.Scale(domain=groups, range=colors), legend=None),
+            order=alt.Order("Order:Q"),
+            tooltip=["Group", "Holdings", "Measure", alt.Tooltip("Share (%):Q", format=".1f")],
+        )
+        .properties(height=50 * len(measures))
+        .configure_view(strokeWidth=0)
+    )
+    st.altair_chart(chart, width="stretch")
+    for col, color, (_, row) in zip(st.columns(len(split)), colors, split.iterrows()):
+        gain = f"{row['Gain share (%)']:.1f}% of gain" if show_gain else f"{inr_short(row['Gain/Loss'], signed=True)} gain"
+        col.markdown(
+            f'<span style="display:inline-block;width:12px;height:12px;border-radius:3px;background:{color}"></span> '
+            f"**{html.escape(row['Group'])}**<br>{row['Value share (%)']:.1f}% of value<br>{gain}",
+            unsafe_allow_html=True,
+        )

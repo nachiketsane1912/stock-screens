@@ -1259,23 +1259,71 @@ def portfolio_view(sheets: dict[str, pd.DataFrame]) -> pd.DataFrame:
     return result[PORTFOLIO_VIEW_COLUMNS]
 
 
-def portfolio_weighted_pe(holdings: pd.DataFrame) -> float:
-    """Overall portfolio PE: a simple weighted average of each holding's PE,
-    weighted by its Current Value. Holdings with no usable PE (missing, or
-    <= 0) or no positive Current Value are excluded, and the weights of the
-    remaining holdings are renormalized over just that subset — a missing
-    Market-sheet row for one holding shouldn't null out the whole portfolio's
-    headline number, unlike the "any missing input -> NA" convention used by
-    the universe screens (e.g. metric_moat_passes).
+def portfolio_earnings_pe(holdings):
+    """(PE, holdings used, % of portfolio value they cover).
+
+    Portfolio PE = total value ÷ total earnings, each holding's earnings being
+    Current Value ÷ PE. Holdings with PE missing or <= 0 are left out of both
+    sides (the Market sheet gives loss-makers a PE of 0, so their losses aren't known).
     """
     usable = holdings.dropna(subset=["PE", "Current Value"])
     usable = usable[(usable["PE"] > 0) & (usable["Current Value"] > 0)]
+    if usable.empty:
+        return float("nan"), 0, 0.0
+    value = usable["Current Value"].sum()
+    earnings = (usable["Current Value"] / usable["PE"]).sum()
+    return float(value / earnings), len(usable), float(value / holdings["Current Value"].sum() * 100)
 
-    total_value = usable["Current Value"].sum()
-    if usable.empty or total_value == 0:
-        return float("nan")
 
-    return float((usable["Current Value"] * usable["PE"]).sum() / total_value)
+def portfolio_gain_split(holdings, drivers=3, top=10):
+    """The biggest gainers one row each, then "Rest of top N" (by value), then "Other N"."""
+    h = holdings.sort_values("Current Value", ascending=False, kind="stable").reset_index(drop=True)
+    total_value, total_gain = h["Current Value"].sum(), h["Gain/Loss"].sum()
+    best = h[h["Gain/Loss"] > 0].sort_values("Gain/Loss", ascending=False, kind="stable").head(drivers)
+    rest = h.drop(best.index)
+    rest_top, other = rest[rest.index < top], rest[rest.index >= top]
+    rows = [(r["Symbol"], "driver", 1, r["Current Value"], r["Gain/Loss"]) for _, r in best.iterrows()]
+    rows += [
+        (label, kind, len(g), g["Current Value"].sum(), g["Gain/Loss"].sum())
+        for label, kind, g in ((f"Rest of top {top}", "top", rest_top), (f"Other {len(other)}", "other", other))
+        if len(g)
+    ]
+    out = pd.DataFrame(rows, columns=["Group", "Kind", "Holdings", "Current Value", "Gain/Loss"])
+    out["Value share (%)"] = out["Current Value"] / total_value * 100 if total_value else float("nan")
+    out["Gain share (%)"] = out["Gain/Loss"] / total_gain * 100 if total_gain > 0 else float("nan")
+    return out
+
+
+SIZE_BANDS = ["Top 10", "1% and above", "Under 1%"]
+
+
+def portfolio_size_band(holdings, top=10, cutoff=1.0):
+    """Each holding's SIZE_BANDS label: the `top` largest, then split at `cutoff`% of portfolio value."""
+    value = holdings["Current Value"]
+    total = value.sum()
+    rank = value.rank(method="first", ascending=False)
+    weight = value / total * 100 if total else value * float("nan")
+    labels = [
+        SIZE_BANDS[0] if r <= top else SIZE_BANDS[1] if w >= cutoff else SIZE_BANDS[2]
+        for r, w in zip(rank, weight)
+    ]
+    return pd.Series(labels, index=holdings.index)
+
+
+def portfolio_size_summary(holdings, top=10, cutoff=1.0):
+    """One row per non-empty size band, with its share of portfolio value and of net gain."""
+    total_value, total_gain = holdings["Current Value"].sum(), holdings["Gain/Loss"].sum()
+    grouped = holdings.groupby(portfolio_size_band(holdings, top, cutoff)).agg(**{
+        "Holdings": ("Symbol", "count"),
+        "Current Value": ("Current Value", "sum"),
+        "Invested": ("Invested", "sum"),
+        "Gain/Loss": ("Gain/Loss", "sum"),
+    })
+    grouped = grouped.reindex([band for band in SIZE_BANDS if band in grouped.index])
+    grouped["Value share (%)"] = grouped["Current Value"] / total_value * 100 if total_value else float("nan")
+    grouped["Gain share (%)"] = grouped["Gain/Loss"] / total_gain * 100 if total_gain > 0 else float("nan")
+    grouped["Gain (%)"] = grouped["Gain/Loss"] / grouped["Invested"].where(grouped["Invested"] != 0) * 100
+    return grouped.rename_axis("Size").reset_index()
 
 
 PORTFOLIO_INDUSTRY_COLUMNS = ["Industry", "Holdings", "Current Value", "Weight (%)", "Gain (%)"]
@@ -1338,7 +1386,7 @@ def portfolio_fundamentals(holdings: pd.DataFrame, universe: pd.DataFrame) -> pd
     Per metric, holdings with a missing value (including a symbol absent from
     `universe`) or a non-positive Current Value are excluded, and weights are
     renormalized over the remaining subset — same convention as
-    portfolio_weighted_pe, so one missing company doesn't null the whole row.
+    portfolio_fundamentals, so one missing company doesn't null the whole row.
     """
     columns = [col for _, _, col in PORTFOLIO_FUNDAMENTAL_METRICS if col in universe.columns]
     merged = holdings[["Symbol", "Current Value"]].merge(
@@ -1379,7 +1427,7 @@ def portfolio_metric_trend(holdings: pd.DataFrame, universe: pd.DataFrame, row: 
     visible at the portfolio level. Per year, holdings missing a value
     (including a symbol absent from `universe`) or with non-positive Current
     Value are excluded and weights renormalized over the remaining subset —
-    same convention as `portfolio_fundamentals`/`portfolio_weighted_pe`.
+    same convention as `portfolio_fundamentals`.
     Returns a Series indexed `"Y1"`..`"Y{years}"` (`Y1` = latest).
     """
     year_cols = [f"{row} Y{y} (%)" for y in range(1, years + 1)]
@@ -2461,7 +2509,7 @@ def portfolio_current_weights(returns: pd.DataFrame, holdings: pd.DataFrame) -> 
     """Each `returns.columns` symbol's current weight in the portfolio —
     Current Value renormalized over only the symbols with a column in
     `returns` (same "exclude and renormalize" convention as
-    `portfolio_fundamentals`/`portfolio_weighted_pe`) — as a 0-1 fraction
+    `portfolio_fundamentals`) — as a 0-1 fraction
     indexed by symbol, same shape as one `efficient_frontier_from_returns`
     row's asset-weight columns, so the two are directly comparable
     (suggested vs. current). All zero if no holding matches a `returns`
@@ -2489,7 +2537,7 @@ def portfolio_frontier_point(
     Weights are each included symbol's Current Value renormalized over only
     the symbols with a column in `returns` (a holding missing/excluded from
     `returns` can't contribute a return/risk estimate) — same "exclude and
-    renormalize" convention as `portfolio_fundamentals`/`portfolio_weighted_pe`.
+    renormalize" convention as `portfolio_fundamentals`.
     `weight_covered_pct` reports how much of the portfolio's total Current
     Value that subset represents, for the page's disclosure caption.
 

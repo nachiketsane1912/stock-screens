@@ -64,3 +64,29 @@ def style_diverging(styler, columns):
         return f"color: {STATUS_MUTED}"
 
     return styler.map(_color, subset=columns)
+
+
+def inr(value, signed=False):
+    """₹ with Indian digit grouping (₹1,23,456), rounded to the rupee. Pass signed=True for gains."""
+    if pd.isna(value):
+        return "—"
+    n = int(round(abs(value)))
+    digits = str(n)
+    head, tail = digits[:-3], digits[-3:]
+    groups = []
+    while head:
+        groups.insert(0, head[-2:])
+        head = head[:-2]
+    sign = "−" if value < 0 and n else ("+" if signed and value > 0 and n else "")
+    return f"{sign}₹{','.join([*groups, tail])}"
+
+
+def inr_short(value, signed=False):
+    """Headline form: ₹55.00 L, ₹1.20 Cr; below ₹1 lakh falls back to inr()."""
+    if pd.isna(value):
+        return "—"
+    size = abs(value)
+    if size < 1e5:
+        return inr(value, signed)
+    text = f"₹{size / 1e7:.2f} Cr" if round(size / 1e5, 2) >= 100 else f"₹{size / 1e5:.2f} L"
+    return ("−" if value < 0 else "+" if signed else "") + text

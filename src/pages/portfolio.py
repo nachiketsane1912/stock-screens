@@ -1,10 +1,11 @@
 import pandas as pd
 import streamlit as st
 
-from charts import render_bar_chart, render_frontier_chart, render_trend_chart
+from charts import render_bar_chart, render_frontier_chart, render_gain_split_chart, render_trend_chart
 from layout import section
 from overrides import resolve_overrides
 from data_loader import (
+    SIZE_BANDS,
     annualized_mean_covariance,
     efficient_frontier_from_returns,
     load_raw,
@@ -13,7 +14,9 @@ from data_loader import (
     merge_ownership_data,
     minimum_variance_weights,
     optimal_shrinkage_intensity,
+    portfolio_earnings_pe,
     portfolio_fundamentals,
+    portfolio_gain_split,
     portfolio_current_weights,
     portfolio_frontier_point,
     portfolio_industry_exposure,
@@ -21,12 +24,29 @@ from data_loader import (
     portfolio_metric_trend,
     portfolio_price_returns,
     portfolio_screen_overlay,
+    portfolio_size_band,
+    portfolio_size_summary,
     portfolio_view,
-    portfolio_weighted_pe,
     risk_parity_weights,
 )
 from prices import holdings_price_history
-from tables import style_diverging, style_tri_state, tri_state_column_config
+from tables import inr, inr_short, style_diverging, style_tri_state, tri_state_column_config
+
+HIGH_PE = 100  # PE above this is highlighted in the Holdings table
+
+
+def percent(value):
+    return "—" if pd.isna(value) else f"{value:+.1f}%".replace("-", "−")
+
+
+def gain_headline(split):
+    drivers = split[split["Kind"] == "driver"]
+    gain_share, value_share = drivers["Gain share (%)"].sum(), drivers["Value share (%)"].sum()
+    if drivers.empty or not split["Gain share (%)"].ge(0).all():
+        return "Where the value sits"
+    noun = "holding" if len(drivers) == 1 else "holdings"
+    return f"{len(drivers)} {noun} made {gain_share:.0f}% of the gain on {value_share:.0f}% of the value"
+
 
 st.title("Portfolio")
 
@@ -57,14 +77,18 @@ total_value = holdings["Current Value"].sum()
 total_gain = total_value - total_invested
 total_gain_pct = (total_gain / total_invested * 100) if total_invested else float("nan")
 
-portfolio_pe = portfolio_weighted_pe(holdings)
+portfolio_pe, pe_count, pe_coverage = portfolio_earnings_pe(holdings)
 
-col1, col2, col3, col4, col5 = st.columns(5)
-col1.metric("Invested", f"₹{total_invested:,.2f}")
-col2.metric("Current Value", f"₹{total_value:,.2f}")
-col3.metric("Gain/Loss", f"₹{total_gain:,.2f}")
-col4.metric("Gain (%)", f"{total_gain_pct:.2f}%" if pd.notna(total_gain_pct) else "—")
-col5.metric("Portfolio PE", f"{portfolio_pe:.2f}" if pd.notna(portfolio_pe) else "—")
+col1, col2, col3, col4 = st.columns([2, 1, 1, 1])
+col1.metric("Current value", inr_short(total_value))
+col2.metric("Invested", inr_short(total_invested))
+col3.metric("Gain", inr_short(total_gain, signed=True), percent(total_gain_pct) if pd.notna(total_gain_pct) else None,
+            delta_arrow="off", delta_color="normal" if total_gain >= 0 else "inverse")
+col4.metric(
+    "Portfolio PE", f"{portfolio_pe:.1f}" if pd.notna(portfolio_pe) else "—",
+    help=f"Total value ÷ total earnings. Covers {pe_count} of {len(holdings)} holdings ({pe_coverage:.0f}% of value); "
+         "loss-makers and holdings without a PE are left out.",
+)
 
 # Computed once, before the tabs below, since Quality and Diversification both read it.
 universe = load_universe_cache()
@@ -76,42 +100,88 @@ holdings_tab, quality_tab, diversification_tab, optimization_tab = st.tabs(
 )
 
 with holdings_tab:
-    st.subheader("Holdings")
-    search = st.text_input("Search by symbol or industry")
-    filtered = holdings.sort_values("Current Value", ascending=False)
-    if search:
-        mask = filtered["Symbol"].str.contains(search, case=False, na=False) | filtered["Industry"].str.contains(
-            search, case=False, na=False
-        )
-        filtered = filtered[mask]
+    split = portfolio_gain_split(holdings)
+    st.subheader(gain_headline(split))
+    render_gain_split_chart(split)
 
+    section("Holdings")
+    size_col, search_col = st.columns([3, 1.2], vertical_alignment="bottom")
+    search = search_col.text_input(
+        "Search by symbol or industry", placeholder="Search symbol or industry", label_visibility="collapsed"
+    ).strip()
+    size = size_col.segmented_control(
+        "Holding size", [*SIZE_BANDS, "All"], default=SIZE_BANDS[0], required=True, disabled=bool(search),
+        label_visibility="collapsed", key="portfolio_size",
+    )
+    filtered = holdings.assign(Size=portfolio_size_band(holdings)).sort_values("Current Value", ascending=False)
+    if search:  # a search always covers every holding, whatever size is picked
+        filtered = filtered[
+            filtered["Symbol"].str.contains(search, case=False, na=False, regex=False)
+            | filtered["Industry"].str.contains(search, case=False, na=False, regex=False)
+        ]
+    elif size != "All":
+        filtered = filtered[filtered["Size"] == size]
     st.caption(f"{len(filtered)} of {len(holdings)} holdings")
 
-    holdings_styler = style_diverging(filtered.style, ["Gain/Loss", "Gain (%)"])
-    event = st.dataframe(
-        holdings_styler,
-        use_container_width=True,
-        hide_index=True,
-        on_select="rerun",
-        selection_mode="single-row",
-        key="portfolio_table",
+    if filtered.empty:
+        st.info("No holdings match. Try a symbol such as ITC, or an industry such as Banks.")
+    else:
+        table = filtered[[
+            "Symbol", "Industry", "Current Value", "Weight (%)", "Invested", "Gain/Loss", "Gain (%)", "PE",
+            "Quantity", "CMP",
+        ]].reset_index(drop=True)
+        styler = style_diverging(
+            table.style.format({
+                "Current Value": inr, "Invested": inr, "Gain/Loss": lambda v: inr(v, signed=True),
+                "Gain (%)": percent, "PE": lambda v: f"{v:.1f}" if v > 0 else "—",
+                "Quantity": "{:,.0f}", "CMP": "₹{:,.2f}",
+            }, na_rep="—"),
+            ["Gain/Loss", "Gain (%)"],
+        ).map(lambda v: "color: #B23A0A; font-weight: 600" if v > HIGH_PE else "", subset=["PE"])
+        event = st.dataframe(
+            styler, width="stretch", height="content" if len(table) <= 25 else 700, row_height=40, hide_index=True,
+            on_select="rerun", selection_mode="single-row", key=f"portfolio_table_{size}_{search}",
+            column_config={
+                "Current Value": st.column_config.NumberColumn("Value"),
+                "Weight (%)": st.column_config.ProgressColumn(
+                    "Weight", format="%.1f%%", min_value=0, max_value=float(holdings["Weight (%)"].max()), color="#9DB4C8"
+                ),
+            },
+        )
+        if event.selection.rows:
+            st.session_state["jump_to_symbol"] = table.iloc[event.selection.rows[0]]["Symbol"]
+            st.switch_page("src/pages/data_explorer.py")
+
+    summary = portfolio_size_summary(holdings)
+    small = summary[summary["Size"] == SIZE_BANDS[2]]
+    if small.empty:
+        section("Holdings by size")
+    else:
+        small = small.iloc[0]
+        title = f"{small['Holdings']} holdings sit below 1% each: {small['Value share (%)']:.0f}% of the value"
+        if pd.notna(small["Gain share (%)"]):
+            title += f", {small['Gain share (%)']:.0f}% of the gain".replace("-", "−")
+        section(title)
+    summary = summary[[
+        "Size", "Holdings", "Current Value", "Value share (%)", "Invested", "Gain/Loss", "Gain (%)", "Gain share (%)",
+    ]]
+    st.dataframe(
+        style_diverging(
+            summary.style.format({
+                "Current Value": inr, "Invested": inr, "Gain/Loss": lambda v: inr(v, signed=True),
+                "Gain (%)": percent, "Gain share (%)": "{:.1f}%",
+            }, na_rep="—"),
+            ["Gain/Loss", "Gain (%)"],
+        ),
+        width="stretch", hide_index=True, row_height=40,
         column_config={
-            "Invested": st.column_config.NumberColumn(format="₹ %,.2f"),
-            "CMP": st.column_config.NumberColumn(format="₹ %,.2f"),
-            "Current Value": st.column_config.NumberColumn(format="₹ %,.2f"),
-            "Gain/Loss": st.column_config.NumberColumn(format="₹ %,.2f"),
-            "Gain (%)": st.column_config.NumberColumn(format="%.2f%%"),
-            "Weight (%)": st.column_config.NumberColumn(format="%.2f%%"),
-            "PE": st.column_config.NumberColumn(format="%.2f"),
+            "Current Value": st.column_config.NumberColumn("Value"),
+            "Value share (%)": st.column_config.ProgressColumn(
+                "Share of value", format="%.1f%%", min_value=0, max_value=100, color="#9DB4C8"
+            ),
+            "Gain share (%)": st.column_config.NumberColumn("Share of gain"),
         },
     )
-    if event.selection.rows:
-        st.session_state["jump_to_symbol"] = filtered.iloc[event.selection.rows[0]]["Symbol"]
-        st.switch_page("src/pages/data_explorer.py")
-
-    section("Allocation")
-    allocation = holdings.sort_values("Current Value", ascending=False).set_index("Symbol")["Current Value"]
-    render_bar_chart(allocation)
 
 with quality_tab:
     st.subheader("Fundamentals")
