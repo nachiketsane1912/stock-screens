@@ -830,3 +830,67 @@ def render_gain_split_chart(split):
             f"**{html.escape(row['Group'])}**<br>{row['Value share (%)']:.1f}% of value<br>{gain}",
             unsafe_allow_html=True,
         )
+
+
+ROCE_BAND_COLORS = {
+    "20% and above": "#1E3A5F", "10% to 20%": "#6E9CC4", "Below 10%": "#C2410C", "Financials": "#B9C3CE", "No ROCE": "#DCE0E6",
+}
+
+
+def render_roce_band_chart(bands):
+    """One stacked bar: share of portfolio value by ROCE band, over a legend row."""
+    if bands.empty or bands["Value share (%)"].isna().all():
+        st.caption("Not enough data")
+        return
+    names = bands["Band"].tolist()
+    colors = [ROCE_BAND_COLORS[name] for name in names]
+    chart = (
+        alt.Chart(bands.assign(Order=range(len(bands))))
+        .mark_bar(stroke="white", strokeWidth=2, size=30)
+        .encode(
+            x=alt.X("Value share (%):Q", stack="zero", scale=alt.Scale(domain=[0, 100], clamp=True), axis=None),
+            color=alt.Color("Band:N", sort=names, scale=alt.Scale(domain=names, range=colors), legend=None),
+            order=alt.Order("Order:Q"),
+            tooltip=["Band", "Holdings", alt.Tooltip("Value share (%):Q", format=".1f")],
+        )
+        .properties(height=50)
+        .configure_view(strokeWidth=0)
+    )
+    st.altair_chart(chart, width="stretch")
+    for col, color, (_, row) in zip(st.columns(len(bands)), colors, bands.iterrows()):
+        noun = "holding" if row["Holdings"] == 1 else "holdings"
+        col.markdown(
+            f'<span style="display:inline-block;width:12px;height:12px;border-radius:3px;background:{color}"></span> '
+            f"**{html.escape(row['Band'])}**<br>{row['Value share (%)']:.1f}% of value<br>{row['Holdings']} {noun}",
+            unsafe_allow_html=True,
+        )
+
+
+def render_comparison_trend(frame):
+    """Two lines (Yours solid, All listed dashed), labelled at their right-hand end."""
+    if frame["Yours"].isna().all():
+        st.caption("Not enough history")
+        return
+    years = frame.index.tolist()
+    long = frame.rename_axis("Year").reset_index().melt("Year", var_name="Series", value_name="Value").dropna()
+    series = ["Yours", "All listed"]
+    color = alt.Color("Series:N", scale=alt.Scale(domain=series, range=["#1E3A5F", "#7A8494"]), legend=None)
+    base = alt.Chart(long).encode(
+        x=alt.X("Year:N", sort=years, title=None, axis=alt.Axis(labelAngle=0)),
+        y=alt.Y("Value:Q", title=None, scale=alt.Scale(zero=True), axis=alt.Axis(labelExpr="datum.label + '%'", tickCount=6)),
+        color=color,
+    )
+    lines = base.mark_line(strokeWidth=3).encode(
+        strokeDash=alt.StrokeDash("Series:N", scale=alt.Scale(domain=series, range=[[1, 0], [6, 5]]), legend=None),
+    )
+    points = base.mark_point(size=50, filled=True).encode(tooltip=["Year", "Series", alt.Tooltip("Value:Q", format=".1f")])
+    last = long.groupby("Series", as_index=False).tail(1)
+    last = last.assign(Label=[f"{s} {v:.1f}%" for s, v in zip(last["Series"], last["Value"])])
+    labels = (
+        alt.Chart(last).mark_text(align="left", dx=10, fontSize=14, fontWeight="bold")
+        .encode(x=alt.X("Year:N", sort=years), y="Value:Q", text="Label:N", color=color)
+    )
+    st.altair_chart(
+        (lines + points + labels).properties(height=CHART_HEIGHT, padding={"right": 10}).configure_view(strokeWidth=0),
+        width="stretch",
+    )

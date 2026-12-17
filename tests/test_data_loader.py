@@ -61,7 +61,6 @@ from data_loader import (
     net_net_passes,
     peer_median_with_fallback,
     pmi_status,
-    portfolio_metric_trend,
     portfolio_market_share,
     portfolio_current_weights,
     portfolio_frontier_point,
@@ -69,7 +68,6 @@ from data_loader import (
     portfolio_screen_overlay,
     portfolio_view,
     PORTFOLIO_VIEW_COLUMNS,
-    portfolio_fundamentals,
     portfolio_industry_exposure,
     portfolio_earnings_pe,
     portfolio_gain_split,
@@ -94,6 +92,14 @@ from data_loader import (
     vijay_malik_passes,
     vijay_malik_pro_passes,
     weighted_average_by_year,
+    SCREEN_LABELS,
+    mask_negative_net_worth,
+    portfolio_quality_frame,
+    portfolio_quality_table,
+    portfolio_quality_trend,
+    portfolio_roce_bands,
+    screen_family_scores,
+    value_weighted_median,
 )
 
 
@@ -719,57 +725,6 @@ def test_portfolio_industry_exposure_empty_holdings():
     result = portfolio_industry_exposure(pd.DataFrame(columns=PORTFOLIO_VIEW_COLUMNS))
 
     assert result.empty
-
-
-# --- portfolio_fundamentals --------------------------------------------------------
-
-def _fundamentals_row(result, metric):
-    return result[result["Metric"] == metric].iloc[0]
-
-
-def test_portfolio_fundamentals_median_and_weighted_average():
-    holdings = pd.DataFrame({
-        "Symbol": ["AAA", "BBB", "CCC"],
-        "Current Value": [500.0, 300.0, 200.0],  # weights 50% / 30% / 20%
-    })
-    universe = pd.DataFrame({
-        "Symbol": ["AAA", "BBB", "CCC"],
-        "ROCEExCash Y1 (%)": [10.0, 20.0, 40.0],
-    })
-
-    row = _fundamentals_row(portfolio_fundamentals(holdings, universe), "Nalanda's F (ROCE ex-cash)")
-
-    assert row["Median"] == pytest.approx(20.0)
-    assert row["Weighted Avg"] == pytest.approx(0.5 * 10 + 0.3 * 20 + 0.2 * 40)  # 19.0
-    assert row["Coverage"] == "3 of 3 holdings"
-
-
-def test_portfolio_fundamentals_excludes_missing_and_renormalizes():
-    holdings = pd.DataFrame({
-        "Symbol": ["AAA", "BBB", "CCC"],
-        "Current Value": [600.0, 400.0, 1000.0],
-    })
-    universe = pd.DataFrame({
-        "Symbol": ["AAA", "BBB"],  # CCC absent from the universe entirely
-        "ROE Y1 (%)": [10.0, float("nan")],
-    })
-
-    row = _fundamentals_row(portfolio_fundamentals(holdings, universe), "ROE")
-
-    assert row["Median"] == pytest.approx(10.0)
-    assert row["Weighted Avg"] == pytest.approx(10.0)
-    assert row["Coverage"] == "1 of 3 holdings"
-
-
-def test_portfolio_fundamentals_nan_when_no_usable_values():
-    holdings = pd.DataFrame({"Symbol": ["AAA"], "Current Value": [100.0]})
-    universe = pd.DataFrame({"Symbol": ["AAA"], "ROCE Y1 (%)": [float("nan")]})
-
-    row = _fundamentals_row(portfolio_fundamentals(holdings, universe), "ROCE")
-
-    assert pd.isna(row["Median"])
-    assert pd.isna(row["Weighted Avg"])
-    assert row["Coverage"] == "0 of 1 holdings"
 
 
 # --- build_universe_cache / cache ------------------------------------------------
@@ -2252,51 +2207,6 @@ def test_efficient_frontier_from_returns_infeasible_sector_caps_returns_empty():
     # Both sectors capped at 0.1 -> at most 0.2 total weight achievable, can never sum to 1.
     frontier = efficient_frontier_from_returns(returns, sector_by_symbol=sectors, max_sector_weight=0.1)
     assert frontier.empty
-
-
-# --- portfolio_metric_trend ---------------------------------------------------------
-
-def test_portfolio_metric_trend_weighted_average_per_year():
-    holdings = pd.DataFrame({"Symbol": ["AAA", "BBB"], "Current Value": [100.0, 300.0]})
-    universe = pd.DataFrame({
-        "Symbol": ["AAA", "BBB"],
-        **{f"ROCE Y{y} (%)": [10.0, 20.0] for y in range(1, 11)},
-    })
-
-    result = portfolio_metric_trend(holdings, universe, "ROCE")
-
-    # Weighted: (100*10 + 300*20) / 400 = 17.5, same every year since both
-    # holdings are flat across all 10 years.
-    assert list(result.index) == [f"Y{y}" for y in range(1, 11)]
-    assert result.tolist() == pytest.approx([17.5] * 10)
-
-
-def test_portfolio_metric_trend_excludes_missing_and_renormalizes():
-    holdings = pd.DataFrame({"Symbol": ["AAA", "BBB", "MISSING"], "Current Value": [100.0, 300.0, 1000.0]})
-    universe = pd.DataFrame({
-        "Symbol": ["AAA", "BBB"],
-        **{f"ROCE Y{y} (%)": [10.0, 20.0] for y in range(1, 11)},
-    })
-
-    result = portfolio_metric_trend(holdings, universe, "ROCE")
-
-    # MISSING isn't in `universe` at all, so it's excluded from every year,
-    # and the remaining weights (100/300) renormalize to the same 17.5.
-    assert result.tolist() == pytest.approx([17.5] * 10)
-
-
-def test_portfolio_metric_trend_all_missing_year_is_nan():
-    holdings = pd.DataFrame({"Symbol": ["AAA"], "Current Value": [100.0]})
-    universe = pd.DataFrame({
-        "Symbol": ["AAA"],
-        **{f"ROCE Y{y} (%)": [10.0] for y in range(1, 10)},
-        "ROCE Y10 (%)": [float("nan")],
-    })
-
-    result = portfolio_metric_trend(holdings, universe, "ROCE")
-
-    assert pd.isna(result["Y10"])
-    assert result["Y1"] == pytest.approx(10.0)
 
 
 # --- scalar_metric_passes ---------------------------------------------------------
@@ -4618,3 +4528,121 @@ def test_size_bands_and_summary():
 
 def test_size_summary_drops_empty_bands():
     assert portfolio_size_summary(_holdings([["A", 1, 2, 1]]))["Size"].tolist() == ["Top 10"]
+
+
+# --- portfolio quality -------------------------------------------------------------
+
+def _quality_universe():
+    """AAA, BBB, EEE, FFF are ordinary companies, CCC a lender, NEG has negative net worth."""
+    symbols = ["AAA", "BBB", "EEE", "FFF", "CCC", "NEG"]
+    data = {
+        "Symbol": symbols,
+        "Macro-economic Sector": ["Industrials"] * 4 + ["Financial Services", "Industrials"],
+        "Rev 10Y CAGR (%)": [10.0] * 6,
+        "Net 10Y CAGR (%)": [10.0] * 6,
+        "SSGR (%)": [5.0, 5.0, 5.0, 5.0, 5000.0, 5.0],
+        "DebtEquity Latest (%)": [10.0, 50.0, 30.0, 40.0, 900.0, -500.0],
+        "InterestCoverage Latest (x)": [5.0] * 6,
+        "CurrentRatio Latest (x)": [2.0] * 6,
+    }
+    for y in range(1, 11):
+        data[f"ROCE Y{y} (%)"] = [30.0, 12.0, 8.0, 10.0, 6.0, float("nan")]
+        data[f"ROE Y{y} (%)"] = [20.0, 10.0, 8.0, 9.0, 15.0, 200.0]
+        data[f"NetWorth Y{y} (Cr)"] = [100.0, 100.0, 100.0, 100.0, 100.0, -50.0]
+        for row in ("ROCEExCash", "OPM", "NPM"):
+            data[f"{row} Y{y} (%)"] = [10.0] * 6
+    return pd.DataFrame(data)
+
+
+def _quality_inputs():
+    holdings = pd.DataFrame({
+        "Symbol": ["AAA", "BBB", "CCC", "NEG", "ZZZ"],  # ZZZ isn't in the universe
+        "Industry": ["X"] * 5,
+        "Current Value": [500.0, 200.0, 200.0, 60.0, 40.0],
+        "Weight (%)": [50.0, 20.0, 20.0, 6.0, 4.0],
+    })
+    universe = mask_negative_net_worth(_quality_universe())
+    return portfolio_quality_frame(holdings, universe), universe
+
+
+def test_value_weighted_median_ignores_an_extreme_value():
+    weights = pd.Series([40.0, 40.0, 20.0])
+    assert value_weighted_median(pd.Series([10.0, 20.0, 5000.0]), weights) == 20.0
+    assert value_weighted_median(pd.Series([10.0, 20.0, 21.0]), weights) == 20.0
+
+
+def test_value_weighted_median_skips_missing_and_unweighted_values():
+    values = pd.Series([1.0, float("nan"), 3.0, 99.0])
+    assert value_weighted_median(values, pd.Series([1.0, 50.0, 2.0, 0.0])) == 3.0
+    assert pd.isna(value_weighted_median(pd.Series([float("nan")]), pd.Series([1.0])))
+
+
+def test_mask_negative_net_worth_blanks_roe_and_debt_only_there():
+    original = _quality_universe()
+    masked = mask_negative_net_worth(original).set_index("Symbol")
+    assert pd.isna(masked.loc["NEG", "ROE Y1 (%)"]) and pd.isna(masked.loc["NEG", "DebtEquity Latest (%)"])
+    assert masked.loc["AAA", "ROE Y1 (%)"] == 20.0
+    assert original["ROE Y1 (%)"].notna().all()  # the caller's frame is untouched
+
+
+def test_portfolio_roce_bands():
+    quality, _ = _quality_inputs()
+    bands = portfolio_roce_bands(quality).set_index("Band")
+    assert bands.index.tolist() == ["20% and above", "10% to 20%", "Financials", "No ROCE"]  # "Below 10%" is empty
+    assert bands["Holdings"].tolist() == [1, 1, 1, 2]
+    assert bands["Value share (%)"].tolist() == pytest.approx([50, 20, 20, 10])
+    assert bands.loc["No ROCE", "Largest"] == "NEG"
+
+
+@pytest.mark.parametrize("roce, band", [(9.99, "Below 10%"), (10.0, "10% to 20%"), (20.0, "20% and above")])
+def test_portfolio_quality_frame_band_edges(roce, band):
+    universe = _quality_universe()
+    universe.loc[0, "ROCE Y1 (%)"] = roce
+    holdings = pd.DataFrame({"Symbol": ["AAA"], "Industry": ["X"], "Current Value": [1.0], "Weight (%)": [100.0]})
+    assert portfolio_quality_frame(holdings, universe)["Band"].tolist() == [band]
+
+
+def test_portfolio_quality_table_leaves_out_financials():
+    quality, universe = _quality_inputs()
+    table = portfolio_quality_table(quality, universe, financial=False).set_index("Measure")
+    assert table.loc["ROCE", "Yours"] == 30.0  # 500 of the 700 with a ROCE
+    assert table.loc["ROCE", "All listed"] == 11.0  # median of 30, 12, 8, 10
+    assert table.loc["ROCE", "Ahead (%)"] == pytest.approx(100.0)
+    assert table.loc["ROCE", "Coverage"] == "2 of 4"
+    assert table.loc["SSGR", "Yours"] == 5.0  # the lender's 5000 never enters
+    # Debt: lower is better, and NEG's negative ratio doesn't count as "less debt".
+    assert table.loc["Debt to equity", "All listed"] == 35.0
+    assert table.loc["Debt to equity", "Ahead (%)"] == pytest.approx(500 / 700 * 100)
+
+
+def test_portfolio_quality_table_for_financials():
+    quality, universe = _quality_inputs()
+    table = portfolio_quality_table(quality, universe, financial=True).set_index("Measure")
+    assert table.index.tolist() == ["ROE", "Net margin", "Revenue growth, 10Y", "Profit growth, 10Y"]
+    assert table.loc["ROE", "Yours"] == 15.0
+    assert table.loc["ROE", "Ahead (%)"] == 0.0  # equal to the typical one isn't ahead
+
+
+def test_portfolio_quality_table_with_no_matching_holdings_is_nan():
+    quality, universe = _quality_inputs()
+    table = portfolio_quality_table(quality[quality["Financial"]], universe, financial=False)
+    assert table["Yours"].isna().all() and table["Ahead (%)"].isna().all()
+
+
+def test_portfolio_quality_trend_is_chronological_with_real_years():
+    quality, universe = _quality_inputs()
+    universe.loc[universe["Symbol"] == "AAA", "ROCE Y10 (%)"] = 3.0
+    quality.loc[quality["Symbol"] == "AAA", "ROCE Y10 (%)"] = 3.0
+    trend = portfolio_quality_trend(quality, universe, "ROCE", [f"FY{y}" for y in range(26, 16, -1)])
+    assert trend.index.tolist() == [f"FY{y}" for y in range(17, 27)]
+    assert trend.loc["FY17", "Yours"] == 3.0 and trend.loc["FY26", "Yours"] == 30.0
+    assert trend.loc["FY26", "All listed"] == 11.0
+
+
+def test_screen_family_scores_count_true_only():
+    overlay = pd.DataFrame({"Symbol": ["AAA"], **{label: [pd.NA] for label, _ in SCREEN_LABELS}})
+    moats = [label for label, group in SCREEN_LABELS if group == "Moats"]
+    overlay[moats[0]], overlay[moats[1]] = True, False
+    overlay["Market Share – Declining"] = True  # not a quality check, so never counted
+    scores = screen_family_scores(overlay).iloc[0]
+    assert (scores["Moats"], scores["Nalanda's F"], scores["Vijay Malik Pro"]) == (1, 0, 0)

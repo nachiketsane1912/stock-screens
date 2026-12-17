@@ -1,33 +1,44 @@
 import pandas as pd
 import streamlit as st
 
-from charts import render_bar_chart, render_frontier_chart, render_gain_split_chart, render_trend_chart
+from charts import (
+    render_bar_chart,
+    render_comparison_trend,
+    render_frontier_chart,
+    render_gain_split_chart,
+    render_roce_band_chart,
+)
 from layout import section
 from overrides import resolve_overrides
 from data_loader import (
     SIZE_BANDS,
+    annual_period_labels,
     annualized_mean_covariance,
     efficient_frontier_from_returns,
     load_raw,
     load_universe_cache,
+    mask_negative_net_worth,
     merge_market_data,
     merge_ownership_data,
     minimum_variance_weights,
     optimal_shrinkage_intensity,
     portfolio_earnings_pe,
-    portfolio_fundamentals,
     portfolio_gain_split,
     portfolio_current_weights,
     portfolio_frontier_point,
     portfolio_industry_exposure,
     portfolio_market_share,
-    portfolio_metric_trend,
     portfolio_price_returns,
+    portfolio_quality_frame,
+    portfolio_quality_table,
+    portfolio_quality_trend,
+    portfolio_roce_bands,
     portfolio_screen_overlay,
     portfolio_size_band,
     portfolio_size_summary,
     portfolio_view,
     risk_parity_weights,
+    screen_family_scores,
 )
 from prices import holdings_price_history
 from tables import inr, inr_short, style_diverging, style_tri_state, tri_state_column_config
@@ -46,6 +57,42 @@ def gain_headline(split):
         return "Where the value sits"
     noun = "holding" if len(drivers) == 1 else "holdings"
     return f"{len(drivers)} {noun} made {gain_share:.0f}% of the gain on {value_share:.0f}% of the value"
+
+
+BEHIND_COLOR = "color: #B23A0A; font-weight: 600"
+
+
+def quality_headline(table):
+    roce = table.set_index("Measure").loc["ROCE"]
+    if pd.isna(roce["Yours"]) or pd.isna(roce["All listed"]):
+        return "Return on capital"
+    return (
+        f"Your companies earn {roce['Yours']:.0f}% on capital; "
+        f"the typical listed company earns {roce['All listed']:.0f}%"
+    )
+
+
+def show_quality_table(table):
+    shown = pd.DataFrame({
+        "Measure": table["Measure"],
+        "Yours": [fmt.format(v) if pd.notna(v) else "—" for v, fmt in zip(table["Yours"], table["Format"])],
+        "All listed": [fmt.format(v) if pd.notna(v) else "—" for v, fmt in zip(table["All listed"], table["Format"])],
+        "Ahead (%)": table["Ahead (%)"],
+        "Holdings": table["Coverage"],
+    })
+    behind = table["Ahead (%)"] < 50
+    styler = shown.style.apply(lambda _: [BEHIND_COLOR if b else "" for b in behind], subset=["Yours"])
+    st.dataframe(
+        styler, width="stretch", height="content", hide_index=True,
+        column_config={
+            "Yours": st.column_config.TextColumn(alignment="right"),
+            "All listed": st.column_config.TextColumn(alignment="right"),
+            "Ahead (%)": st.column_config.ProgressColumn(
+                "Your money ahead", format="%.0f%%", min_value=0, max_value=100, color="#1E3A5F"
+            ),
+            "Holdings": st.column_config.TextColumn("Holdings with data"),
+        },
+    )
 
 
 st.title("Portfolio")
@@ -141,6 +188,7 @@ with holdings_tab:
         event = st.dataframe(
             styler, width="stretch", height="content" if len(table) <= 25 else 700, row_height=40, hide_index=True,
             on_select="rerun", selection_mode="single-row", key=f"portfolio_table_{size}_{search}",
+            placeholder="—",
             column_config={
                 "Current Value": st.column_config.NumberColumn("Value"),
                 "Weight (%)": st.column_config.ProgressColumn(
@@ -184,73 +232,120 @@ with holdings_tab:
     )
 
 with quality_tab:
-    st.subheader("Fundamentals")
     if universe is None:
         st.info("Open the Screens page once to build the fundamentals cache.")
     else:
-        fundamentals = portfolio_fundamentals(holdings, universe)
-        nalanda = fundamentals[fundamentals["Metric"] == "Nalanda's F (ROCE ex-cash)"].iloc[0]
-        f1, f2 = st.columns(2)
-        f1.metric("Median Nalanda's F", f"{nalanda['Median']:.2f}%" if pd.notna(nalanda["Median"]) else "—")
-        f2.metric("Weighted Nalanda's F", f"{nalanda['Weighted Avg']:.2f}%" if pd.notna(nalanda["Weighted Avg"]) else "—")
-        st.dataframe(
-            fundamentals.style.format({"Median": "{:.2f}", "Weighted Avg": "{:.2f}"}, na_rep="—"),
-            use_container_width=True,
-            hide_index=True,
-        )
-        st.caption(
-            "Latest completed FY. Weighted by Current Value. Holdings missing a value are excluded per metric."
-        )
+        clean_universe = mask_negative_net_worth(universe)
+        quality = portfolio_quality_frame(holdings, clean_universe)
+        companies = portfolio_quality_table(quality, clean_universe, financial=False)
 
-    section("Trends")
-    if universe is None:
-        st.info("Open the Screens page once to build the fundamentals cache.")
-    else:
-        trend_options = {
-            "ROCE": "ROCE",
-            "Nalanda's F (ROCE ex-cash)": "ROCEExCash",
-            "Operating Margin": "OPM",
-            "Net Margin": "NPM",
-            "ROE": "ROE",
-        }
-        trend_label = st.selectbox("Metric", list(trend_options.keys()), key="portfolio_trend_metric")
-        trend_series = portfolio_metric_trend(holdings, universe, trend_options[trend_label])
-        trend_frame = pd.DataFrame({trend_label: trend_series.iloc[::-1]})
-        render_trend_chart(trend_frame, x_field="Year", x_type="N")
-        st.caption(
-            "Current Value-weighted average across holdings, oldest (Y10) to latest completed FY (Y1). "
-            "Holdings missing a value for a given year are excluded and weights renormalized — same convention "
-            "as the Fundamentals table above, just shown across all 10 years instead of just the latest."
-        )
+        st.subheader(quality_headline(companies))
+        st.caption("ROCE in the latest year, leaving out financials. Half of the remaining money is in companies above your figure.")
+        bands = portfolio_roce_bands(quality)
+        render_roce_band_chart(bands)
+        weak = bands[bands["Band"] == "Below 10%"]
+        if not weak.empty:
+            weak = weak.iloc[0]
+            st.caption(
+                f"Largest holding earning below 10%: {weak['Largest']}, {weak['Largest share (%)']:.1f}% of your portfolio."
+            )
 
-    section("Screens")
-    if universe is None:
-        st.info("Open the Screens page once to build the fundamentals cache.")
-    else:
+        st.divider()
+        value = quality["Current Value"].sum()
+        financial_share = quality.loc[quality["Financial"], "Current Value"].sum() / value * 100 if value else 0.0
+        table_col, trend_col = st.columns([1.15, 1], gap="large")
+        with table_col:
+            st.subheader("Against all listed companies")
+            st.markdown(f"**Everything except financials, {100 - financial_share:.0f}% of value**")
+            show_quality_table(companies)
+            st.caption(
+                "Yours is the middle of your money: half sits in companies above it, half below. Your money ahead is the "
+                "share in companies that beat the typical listed one; orange means under half. For debt to equity, "
+                "ahead means lower. Latest completed year. "
+                "ROE and debt to equity leave out companies with negative net worth."
+            )
+        with trend_col:
+            st.subheader("Ten years of your companies")
+            trend_options = {
+                "ROCE": "ROCE", "Nalanda's F": "ROCEExCash", "ROE": "ROE", "Operating margin": "OPM", "Net margin": "NPM",
+            }
+            trend_label = st.segmented_control(
+                "Measure", list(trend_options), default="ROCE", required=True, label_visibility="collapsed",
+                key="portfolio_quality_trend",
+            )
+            render_comparison_trend(portfolio_quality_trend(
+                quality, clean_universe, trend_options[trend_label], annual_period_labels(sheets)
+            ))
+            st.caption(
+                "Financials left out. This is how the companies you hold today did in past years, at today's weights. "
+                "It isn't your own track record."
+            )
+            if quality["Financial"].any():
+                st.markdown(f"**Financials, {financial_share:.0f}% of value**")
+                show_quality_table(portfolio_quality_table(quality, clean_universe, financial=True))
+
+        section("Quality by holding")
+        band = st.segmented_control(
+            "ROCE band", ["All", *bands["Band"]], default="All", required=True, label_visibility="collapsed",
+            key="portfolio_quality_band",
+        )
         # Reads the same plain "_saved" shadow keys pages/screens.py's widgets copy
         # themselves into on every run — see overrides.resolve_overrides.
-        overrides = resolve_overrides(st.session_state)
+        overlay = portfolio_screen_overlay(universe, holdings, resolve_overrides(st.session_state))
+        listing = quality.merge(screen_family_scores(overlay), on="Symbol", how="left")
+        listing[["ROCE Y1 (%)", "DebtEquity Latest (%)"]] = listing[["ROCE Y1 (%)", "DebtEquity Latest (%)"]].mask(
+            listing["Financial"]
+        )
+        if band != "All":
+            listing = listing[listing["Band"] == band]
+        listing = listing.sort_values("Current Value", ascending=False).reset_index(drop=True)
+        st.caption(f"{len(listing)} of {len(holdings)} holdings, {listing['Current Value'].sum() / value * 100:.1f}% of value"
+                   if value else f"{len(listing)} of {len(holdings)} holdings")
 
-        overlay = portfolio_screen_overlay(universe, holdings, overrides)
-        screen_columns = [c for c in overlay.columns if c not in ("Symbol", "Screens Passed")]
-        overlay = overlay.sort_values("Screens Passed", ascending=False)
-
-        st.caption(f"How many of the {len(screen_columns)} screens each holding currently passes, using the Screens page's current settings.")
-        st.dataframe(
-            overlay[["Symbol", "Screens Passed"]],
-            use_container_width=True,
-            hide_index=True,
+        shown = listing[[
+            "Symbol", "Industry", "Weight (%)", "ROCE Y1 (%)", "ROE Y1 (%)", "Net 10Y CAGR (%)", "DebtEquity Latest (%)",
+            "Moats", "Nalanda's F", "Vijay Malik Pro",
+        ]].rename(columns={
+            "ROCE Y1 (%)": "ROCE", "ROE Y1 (%)": "ROE", "Net 10Y CAGR (%)": "Profit growth, 10Y",
+            "DebtEquity Latest (%)": "Debt to equity",
+        })
+        weak_roce = listing["ROCE Y1 (%)"] < 10
+        weak_roe = listing["Financial"] & (listing["ROE Y1 (%)"] < 10)
+        plain = lambda v: f"{v:.1f}%".replace("-", "−")
+        styler = (
+            shown.style.format(
+                {"ROCE": plain, "ROE": plain, "Profit growth, 10Y": plain, "Debt to equity": plain}, na_rep="—"
+            )
+            .apply(lambda _: [BEHIND_COLOR if w else "" for w in weak_roce], subset=["ROCE"])
+            .apply(lambda _: [BEHIND_COLOR if w else "" for w in weak_roe], subset=["ROE"])
+        )
+        event = st.dataframe(
+            styler, width="stretch", height="content" if len(shown) <= 12 else 520, row_height=40, hide_index=True,
+            on_select="rerun", selection_mode="single-row", key=f"portfolio_quality_table_{band}",
+            placeholder="—",
             column_config={
-                "Screens Passed": st.column_config.ProgressColumn(min_value=0, max_value=len(screen_columns), format="%d"),
+                "Weight (%)": st.column_config.ProgressColumn(
+                    "Weight", format="%.1f%%", min_value=0, max_value=float(holdings["Weight (%)"].max()), color="#9DB4C8"
+                ),
+                "Moats": st.column_config.NumberColumn("Moats (of 7)"),
+                "Nalanda's F": st.column_config.NumberColumn("Nalanda's F (of 4)"),
+                "Vijay Malik Pro": st.column_config.NumberColumn("Vijay Malik Pro (of 9)"),
             },
+        )
+        if event.selection.rows:
+            st.session_state["jump_to_symbol"] = shown.iloc[event.selection.rows[0]]["Symbol"]
+            st.switch_page("src/pages/data_explorer.py")
+        st.caption(
+            "Orange marks ROCE below 10%, or ROE below 10% for financials. A dash means no figure, or one that doesn't suit "
+            "the company: ROCE and debt for financials, ROE and debt where net worth is negative. The last three columns "
+            "count checks passed, using the Screens page's current settings."
         )
 
         with st.expander("Screen pass/fail by holding"):
+            screen_columns = [c for c in overlay.columns if c not in ("Symbol", "Screens Passed")]
             st.dataframe(
                 style_tri_state(overlay[["Symbol", *screen_columns]], screen_columns),
-                use_container_width=True,
-                hide_index=True,
-                column_config=tri_state_column_config(screen_columns),
+                width="stretch", hide_index=True, column_config=tri_state_column_config(screen_columns),
             )
 
 with diversification_tab:

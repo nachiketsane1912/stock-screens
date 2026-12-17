@@ -1360,92 +1360,140 @@ def portfolio_industry_exposure(holdings: pd.DataFrame) -> pd.DataFrame:
     return grouped[PORTFOLIO_INDUSTRY_COLUMNS]
 
 
-PORTFOLIO_FUNDAMENTAL_METRICS = [
-    ("Returns", "Nalanda's F (ROCE ex-cash)", "ROCEExCash Y1 (%)"),
-    ("Returns", "ROCE", "ROCE Y1 (%)"),
-    ("Returns", "ROE", "ROE Y1 (%)"),
-    ("Margins", "OPM", "OPM Y1 (%)"),
-    ("Margins", "NPM", "NPM Y1 (%)"),
-    ("Growth", "Revenue 10Y CAGR", "Rev 10Y CAGR (%)"),
-    ("Growth", "Net Profit 10Y CAGR", "Net 10Y CAGR (%)"),
-    ("Growth", "SSGR", "SSGR (%)"),
-    ("Balance sheet", "Debt/Equity", "DebtEquity Latest (%)"),
-    ("Balance sheet", "Interest Coverage", "InterestCoverage Latest (x)"),
-    ("Balance sheet", "Current Ratio", "CurrentRatio Latest (x)"),
+# label, universe column, higher is better, number format, shown for financials too.
+# ROCE, margins before interest, debt and liquidity ratios don't mean anything for a lender.
+PORTFOLIO_QUALITY_METRICS = [
+    ("ROCE", "ROCE Y1 (%)", True, "{:.1f}%", False),
+    ("Nalanda's F", "ROCEExCash Y1 (%)", True, "{:.1f}%", False),
+    ("ROE", "ROE Y1 (%)", True, "{:.1f}%", True),
+    ("Operating margin", "OPM Y1 (%)", True, "{:.1f}%", False),
+    ("Net margin", "NPM Y1 (%)", True, "{:.1f}%", True),
+    ("Revenue growth, 10Y", "Rev 10Y CAGR (%)", True, "{:.1f}%", True),
+    ("Profit growth, 10Y", "Net 10Y CAGR (%)", True, "{:.1f}%", True),
+    ("SSGR", "SSGR (%)", True, "{:.1f}%", False),
+    ("Debt to equity", "DebtEquity Latest (%)", False, "{:.1f}%", False),
+    ("Interest coverage", "InterestCoverage Latest (x)", True, "{:.1f}×", False),
+    ("Current ratio", "CurrentRatio Latest (x)", True, "{:.1f}", False),
 ]
 
-PORTFOLIO_FUNDAMENTALS_COLUMNS = ["Group", "Metric", "Median", "Weighted Avg", "Coverage"]
+ROCE_BANDS = ["20% and above", "10% to 20%", "Below 10%", "Financials", "No ROCE"]
 
 
-def portfolio_fundamentals(holdings: pd.DataFrame, universe: pd.DataFrame) -> pd.DataFrame:
-    """Aggregate each `PORTFOLIO_FUNDAMENTAL_METRICS` entry across the
-    portfolio's holdings: the plain median and the Current Value-weighted
-    average of that metric's latest-year value, plus a `Coverage` string
-    ("7 of 9 holdings") showing how many holdings had a usable value.
+def value_weighted_median(values: pd.Series, weights: pd.Series) -> float:
+    """The value at which half of `weights` sits at or below it. Unlike a weighted
+    average, one extreme value can't move it. NaN values and non-positive weights
+    are left out; NaN if nothing is left."""
+    usable = pd.DataFrame({"value": values, "weight": weights}).dropna()
+    usable = usable[usable["weight"] > 0].sort_values("value", kind="stable")
+    if usable.empty:
+        return float("nan")
+    return float(usable.loc[usable["weight"].cumsum() >= usable["weight"].sum() / 2, "value"].iloc[0])
 
-    Per metric, holdings with a missing value (including a symbol absent from
-    `universe`) or a non-positive Current Value are excluded, and weights are
-    renormalized over the remaining subset — same convention as
-    portfolio_fundamentals, so one missing company doesn't null the whole row.
-    """
-    columns = [col for _, _, col in PORTFOLIO_FUNDAMENTAL_METRICS if col in universe.columns]
-    merged = holdings[["Symbol", "Current Value"]].merge(
-        universe[["Symbol", *columns]], on="Symbol", how="left"
+
+def mask_negative_net_worth(universe: pd.DataFrame) -> pd.DataFrame:
+    """A copy of `universe` with ROE (each year) and Debt/Equity blanked where net worth
+    was zero or negative: ROE is then only a ±cap, and a negative Debt/Equity would
+    otherwise look like "less debt"."""
+    result = universe.copy()
+    for y in range(1, 11):
+        worth, roe = f"NetWorth Y{y} (Cr)", f"ROE Y{y} (%)"
+        if worth in result.columns and roe in result.columns:
+            result[roe] = result[roe].mask(result[worth] <= 0)
+    if "DebtEquity Latest (%)" in result.columns and "NetWorth Y1 (Cr)" in result.columns:
+        result["DebtEquity Latest (%)"] = result["DebtEquity Latest (%)"].mask(result["NetWorth Y1 (Cr)"] <= 0)
+    return result
+
+
+def portfolio_quality_frame(holdings: pd.DataFrame, universe: pd.DataFrame) -> pd.DataFrame:
+    """One row per holding: Symbol, Industry, Current Value, Weight (%), every universe
+    column the Quality tab reads, `Financial` (bool) and `Band` (ROCE_BANDS). Pass a
+    `universe` already run through mask_negative_net_worth(). A holding that isn't in
+    the universe is kept, with no figures, in the "No ROCE" band."""
+    years = [f"{row} Y{y} (%)" for row in ("ROCE", "ROCEExCash", "ROE", "OPM", "NPM") for y in range(1, 11)]
+    wanted = dict.fromkeys(["Symbol", "Macro-economic Sector", *(m[1] for m in PORTFOLIO_QUALITY_METRICS), *years])
+    frame = holdings[["Symbol", "Industry", "Current Value", "Weight (%)"]].merge(
+        universe[[c for c in wanted if c in universe.columns]].drop_duplicates("Symbol"), on="Symbol", how="left"
     )
-    merged["Current Value"] = pd.to_numeric(merged["Current Value"], errors="coerce")
+    frame["Financial"] = frame["Macro-economic Sector"].eq(FINANCIAL_SECTOR)
+    roce = frame["ROCE Y1 (%)"]
+    frame["Band"] = "No ROCE"
+    frame.loc[roce < 10, "Band"] = "Below 10%"
+    frame.loc[(roce >= 10) & (roce < 20), "Band"] = "10% to 20%"
+    frame.loc[roce >= 20, "Band"] = "20% and above"
+    frame.loc[frame["Financial"], "Band"] = "Financials"
+    return frame
 
+
+def portfolio_roce_bands(quality: pd.DataFrame) -> pd.DataFrame:
+    """Holdings, share of portfolio value, and largest holding per non-empty ROCE band."""
+    total = quality["Current Value"].sum()
     rows = []
-    for group, label, col in PORTFOLIO_FUNDAMENTAL_METRICS:
-        values = pd.to_numeric(merged[col], errors="coerce") if col in merged.columns else pd.Series(
-            float("nan"), index=merged.index
-        )
-        usable = pd.DataFrame({"value": values, "weight": merged["Current Value"]}).dropna()
-        usable = usable[usable["weight"] > 0]
-
-        if usable.empty:
-            median = weighted = float("nan")
-        else:
-            median = float(usable["value"].median())
-            weighted = float((usable["value"] * usable["weight"]).sum() / usable["weight"].sum())
-
-        rows.append({
-            "Group": group,
-            "Metric": label,
-            "Median": median,
-            "Weighted Avg": weighted,
-            "Coverage": f"{len(usable)} of {len(holdings)} holdings",
-        })
-
-    return pd.DataFrame(rows, columns=PORTFOLIO_FUNDAMENTALS_COLUMNS)
+    for band in ROCE_BANDS:
+        group = quality[quality["Band"] == band]
+        if len(group):
+            largest = group.loc[group["Current Value"].idxmax()]
+            rows.append({
+                "Band": band,
+                "Holdings": len(group),
+                "Value share (%)": group["Current Value"].sum() / total * 100 if total else float("nan"),
+                "Largest": largest["Symbol"],
+                "Largest share (%)": largest["Current Value"] / total * 100 if total else float("nan"),
+            })
+    return pd.DataFrame(rows, columns=["Band", "Holdings", "Value share (%)", "Largest", "Largest share (%)"])
 
 
-def portfolio_metric_trend(holdings: pd.DataFrame, universe: pd.DataFrame, row: str, years: int = 10) -> pd.Series:
-    """Current Value-weighted average of `"{row} Y1 (%)"`..`"{row}
-    Y{years} (%)"` across portfolio holdings, one value per year — the
-    historical counterpart to `portfolio_fundamentals()`'s latest-year-only
-    rollup, so a holding's own trend (not just its latest snapshot) is
-    visible at the portfolio level. Per year, holdings missing a value
-    (including a symbol absent from `universe`) or with non-positive Current
-    Value are excluded and weights renormalized over the remaining subset —
-    same convention as `portfolio_fundamentals`.
-    Returns a Series indexed `"Y1"`..`"Y{years}"` (`Y1` = latest).
+def portfolio_quality_table(quality: pd.DataFrame, universe: pd.DataFrame, financial: bool) -> pd.DataFrame:
+    """The portfolio against every listed company of the same kind (financial or not).
+
+    Yours = value-weighted median of the holdings; All listed = plain median of the
+    universe; Ahead (%) = share of the value with a figure that is strictly better than
+    that median. Holdings with no figure are left out per metric (see Coverage).
     """
-    year_cols = [f"{row} Y{y} (%)" for y in range(1, years + 1)]
-    merged = holdings[["Symbol", "Current Value"]].merge(universe[["Symbol", *year_cols]], on="Symbol", how="left")
-    merged["Current Value"] = pd.to_numeric(merged["Current Value"], errors="coerce")
+    mine = quality[quality["Financial"] == financial]
+    peers = universe[universe["Macro-economic Sector"].eq(FINANCIAL_SECTOR) == financial]
+    rows = []
+    for label, column, higher, fmt, for_financials in PORTFOLIO_QUALITY_METRICS:
+        if financial and not for_financials:
+            continue
+        have = mine[mine[column].notna() & (mine["Current Value"] > 0)]
+        typical = peers[column].median()
+        ahead = have[column] > typical if higher else have[column] < typical
+        value = have["Current Value"].sum()
+        rows.append({
+            "Measure": label,
+            "Yours": value_weighted_median(have[column], have["Current Value"]),
+            "All listed": typical,
+            "Ahead (%)": have.loc[ahead, "Current Value"].sum() / value * 100 if value else float("nan"),
+            "Coverage": f"{len(have)} of {len(mine)}",
+            "Format": fmt,
+        })
+    return pd.DataFrame(rows)
 
-    result = {}
-    for y, col in enumerate(year_cols, start=1):
-        values = pd.to_numeric(merged[col], errors="coerce")
-        usable = pd.DataFrame({"value": values, "weight": merged["Current Value"]}).dropna()
-        usable = usable[usable["weight"] > 0]
-        result[f"Y{y}"] = (
-            float((usable["value"] * usable["weight"]).sum() / usable["weight"].sum())
-            if not usable.empty
-            else float("nan")
-        )
 
-    return pd.Series(result)
+def portfolio_quality_trend(
+    quality: pd.DataFrame, universe: pd.DataFrame, row: str, period_labels: list[str], years: int = 10
+) -> pd.DataFrame:
+    """Yours vs All listed for one ratio, financials left out, oldest year first, indexed
+    by real fiscal years. Uses today's holdings at today's weights for every year."""
+    mine = quality[~quality["Financial"]]
+    peers = universe[~universe["Macro-economic Sector"].eq(FINANCIAL_SECTOR)]
+    columns = [f"{row} Y{y} (%)" for y in range(years, 0, -1)]
+    return pd.DataFrame(
+        {
+            "Yours": [value_weighted_median(mine[c], mine["Current Value"]) for c in columns],
+            "All listed": [peers[c].median() for c in columns],
+        },
+        index=pd.Index(_fy_index(period_labels, years), name="Year"),
+    )
+
+
+def screen_family_scores(overlay: pd.DataFrame) -> pd.DataFrame:
+    """Screens passed within the three multi-check families, from portfolio_screen_overlay()."""
+    result = overlay[["Symbol"]].copy()
+    for family in ("Moats", "Nalanda's F", "Vijay Malik Pro"):
+        labels = [label for label, group in SCREEN_LABELS if group == family]
+        result[family] = moat_score({label: overlay[label] for label in labels})
+    return result
 
 
 def industry_metric_thresholds(
@@ -2002,7 +2050,7 @@ def industry_revenue_concentration_trend(
     same "NaN, not a misleading 0, when nobody in the group has data that
     year" guard `industry_overview`'s own HHI column already uses. Returns a
     `Y1`..`Y{years}` Series (Y1 = latest), same convention as every other
-    cached trend (`portfolio_metric_trend`, `aggregate_universe_by_year`) —
+    cached trend (`aggregate_universe_by_year`) —
     callers reverse it to chronological order before charting.
     """
     subset = universe[universe[group_col] == group_value]
@@ -2144,7 +2192,7 @@ def portfolio_market_share(holdings: pd.DataFrame, universe: pd.DataFrame) -> pd
     `Share Δ (pp)` on top — a holding in a too-thin Basic Industry still
     gets a row, with those two columns `NaN` rather than being silently
     dropped (same "always show the row, explain why it's blank" convention
-    as `portfolio_fundamentals`).
+    used across the Portfolio page).
     """
     base = holdings[["Symbol"]].merge(universe[["Symbol", "Basic Industry"]], on="Symbol", how="left")
     summary = company_market_share_summary(universe)
@@ -2508,8 +2556,8 @@ def efficient_frontier_from_returns(
 def portfolio_current_weights(returns: pd.DataFrame, holdings: pd.DataFrame) -> pd.Series:
     """Each `returns.columns` symbol's current weight in the portfolio —
     Current Value renormalized over only the symbols with a column in
-    `returns` (same "exclude and renormalize" convention as
-    `portfolio_fundamentals`) — as a 0-1 fraction
+    `returns` (holdings without a column are left out and the rest
+    renormalized) — as a 0-1 fraction
     indexed by symbol, same shape as one `efficient_frontier_from_returns`
     row's asset-weight columns, so the two are directly comparable
     (suggested vs. current). All zero if no holding matches a `returns`
@@ -2536,8 +2584,8 @@ def portfolio_frontier_point(
 
     Weights are each included symbol's Current Value renormalized over only
     the symbols with a column in `returns` (a holding missing/excluded from
-    `returns` can't contribute a return/risk estimate) — same "exclude and
-    renormalize" convention as `portfolio_fundamentals`.
+    `returns` can't contribute a return/risk estimate) — holdings without
+    a column are left out and the remaining weights renormalized.
     `weight_covered_pct` reports how much of the portfolio's total Current
     Value that subset represents, for the page's disclosure caption.
 
