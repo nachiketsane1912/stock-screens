@@ -25,6 +25,7 @@ from data_loader import (
     MAGIC_FORMULA_DEFAULT_MIN_MARKET_CAP,
     MAGIC_FORMULA_VERSION,
     MOAT_METRIC_CONFIG,
+    DATA_FOLDER,
     RAW_FILE,
     SCREEN_LABELS,
     compute_universe_screens,
@@ -33,7 +34,7 @@ from data_loader import (
     underestimated_ranking,
 )
 
-SNAPSHOT_FOLDER = "screen_history"
+SNAPSHOT_FOLDER = os.path.join(DATA_FOLDER, "screen_history")
 SNAPSHOT_RE = re.compile(r"^snapshot_(\d{4}-\d{2}-\d{2})\.csv$")
 
 SCREEN_COLUMNS = [label for label, _ in SCREEN_LABELS]

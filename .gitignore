@@ -7,6 +7,7 @@ screen_history/
 
 # Internal architecture notes — kept locally, not published to GitHub
 CLAUDE.md
+Specs/
 
 # Generated screen caches (regenerate via the Refresh button on the Screens page)
 universe_cache.csv

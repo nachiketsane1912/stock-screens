@@ -125,7 +125,7 @@ def render_snapshot_controls(universe: pd.DataFrame) -> None:
     today = date.today()
     clicked = st.button(
         "Save monthly snapshot",
-        help="Saves every screen's verdict for every company, with today's Market Caps, to screen_history/. "
+        help="Saves every screen's verdict for every company, with today's Market Caps, to data/screen_history/. "
         "Best done once a month, right after re-pasting the Market sheet.",
     )
     if clicked:
@@ -181,7 +181,7 @@ def search_and_filter(df: pd.DataFrame, passes_col: str, key: str) -> pd.DataFra
 def drill_through(event, df: pd.DataFrame) -> None:
     if event.selection.rows:
         st.session_state["jump_to_symbol"] = df.iloc[event.selection.rows[0]]["Symbol"]
-        st.switch_page("pages/data_explorer.py")
+        st.switch_page("src/pages/data_explorer.py")
 
 
 def render_threshold_controls(

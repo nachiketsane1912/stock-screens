@@ -13,8 +13,11 @@ import pandas as pd
 import streamlit as st
 from scipy.optimize import minimize
 
-RAW_FILE = "Raw data.xlsx"
-UNIVERSE_CACHE_FILE = "universe_cache.csv"
+# Absolute paths, so they work whatever folder the app or a script is started from
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA_FOLDER = os.path.join(PROJECT_ROOT, "data")  # generated files: the universe cache and screen history
+RAW_FILE = os.path.join(PROJECT_ROOT, "Raw data.xlsx")
+UNIVERSE_CACHE_FILE = os.path.join(DATA_FOLDER, "universe_cache.csv")
 
 WIDE_SHEETS = ("Quarter", "IS", "BS")
 COL_RE = re.compile(r"^([A-Za-z]+)-(.+)$")
@@ -4732,6 +4735,7 @@ def load_universe_cache(path: str = UNIVERSE_CACHE_FILE) -> pd.DataFrame | None:
 
 
 def save_universe_cache(df: pd.DataFrame, path: str = UNIVERSE_CACHE_FILE) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     df.to_csv(path, index=False)
 
 

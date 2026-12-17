@@ -22,7 +22,7 @@ A Streamlit app for exploring the fundamentals of a universe of stocks (quarterl
   - An optional **Market** sheet (see below) supplies live Price/P·E/Market Cap, used by the Vijay Malik and Net-Net screens and shown on the Data Explorer page.
 - **Track Record** — how each screen's past picks actually did. Every screen's verdicts are saved as a dated monthly snapshot (see *Saving a monthly snapshot* below); this page measures each list's later return (change in Market Cap, so share splits don't distort it) over 1/3/6/12 months or to today, against an equal-weighted benchmark of similarly sized companies, with hit rate, excess return and how many picks went missing. Fewer than 12 monthly snapshots is too little data to judge a screen.
 - **Portfolio** — your own holdings (from an optional **Portfolio** sheet, see below): Current Value, Gain/Loss, Gain (%) and portfolio-weight per holding, computed automatically, plus total Invested/Current Value/Gain summary metrics, a Current-Value-weighted overall Portfolio PE (sourced from the optional **Market** sheet), and an allocation chart. Click a row to jump to that company in the Data Explorer.
-- **Industries** — treats each industry (at Basic Industry, Industry, Sector or Macro-economic Sector level) as the thing being measured, in four views: **Compare** (an industry map of like-for-like revenue growth vs median ROCE, bubbles sized by market cap and coloured by life-cycle phase, with trails showing where each industry was one window earlier; a ranked heatmap of margins, returns, debt and SSGR; and a full scorecard), **Life cycle** (a timeline of every industry's phase, Emergent / Growth / Mature / Decline, year by year, plus counts at all four levels), **Deep dive** (one industry over 10 years: current phase and direction, a like-for-like revenue index, signs of maturing, concentration, margin and growth trends, company roster) and **Companies** (how spread out each industry's companies are, and who is gaining or losing market share). Commodity industries are flagged as cyclical from a hand-edited list in `industry_config.py`.
+- **Industries** — treats each industry (at Basic Industry, Industry, Sector or Macro-economic Sector level) as the thing being measured, in four views: **Compare** (an industry map of like-for-like revenue growth vs median ROCE, bubbles sized by market cap and coloured by life-cycle phase, with trails showing where each industry was one window earlier; a ranked heatmap of margins, returns, debt and SSGR; and a full scorecard), **Life cycle** (a timeline of every industry's phase, Emergent / Growth / Mature / Decline, year by year, plus counts at all four levels), **Deep dive** (one industry over 10 years: current phase and direction, a like-for-like revenue index, signs of maturing, concentration, margin and growth trends, company roster) and **Companies** (how spread out each industry's companies are, and who is gaining or losing market share). Commodity industries are flagged as cyclical from a hand-edited list in `src/industry_config.py`.
 - **Macro** — trend charts (Growth & Activity, Prices, PMI, External) built from the **Macro** sheet, a latest-snapshot table (latest/prior reading and change for every parameter), a CPI basket breakdown ranked by cumulative change since the earliest available reading, and a Manufacturing/Services PMI Expansion/Contraction status.
 
 ## Getting started
@@ -44,7 +44,7 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-This opens the app at `http://localhost:8501`. The first time you open the **Screens** page, it computes results across the whole universe of companies (~1 minute for ~2000 companies) and caches them to `universe_cache.csv`; every later visit loads instantly from that cache until you click **Refresh**.
+This opens the app at `http://localhost:8501`. The first time you open the **Screens** page, it computes results across the whole universe of companies (~1 minute for ~2000 companies) and caches them to `data/universe_cache.csv`; every later visit loads instantly from that cache until you click **Refresh**.
 
 ### Ownership data (Nalanda Funnel)
 
@@ -52,7 +52,11 @@ The Nalanda Funnel reads six columns you maintain in the `Industry` sheet, after
 
 ### Saving a monthly snapshot
 
-Once a month, ideally right after re-pasting the `Market` sheet, open **Screens** and click **Save monthly snapshot**. It records every screen's verdict for every company, with that day's Market Caps and the thresholds currently set on the page, to `screen_history/`. The **Track Record** page needs at least two snapshots (a month or more apart) before it shows anything useful. Nothing is saved automatically, and past snapshots can't be back-filled — the workbook has no historical market caps.
+Once a month, ideally right after re-pasting the `Market` sheet, open **Screens** and click **Save monthly snapshot**. It records every screen's verdict for every company, with that day's Market Caps and the thresholds currently set on the page, to `data/screen_history/`. The **Track Record** page needs at least two snapshots (a month or more apart) before it shows anything useful. Nothing is saved automatically, and past snapshots can't be back-filled — the workbook has no historical market caps.
+
+### Share prices (Market data store)
+
+Daily share prices come from the shared store in `Finance\Market data` (run its `fetch_india.bat` weekly). The Portfolio page's Optimization tab uses them, falling back to an optional `Portfolio price history` sheet (Date + one column of weekly closes per symbol) for any holding the store doesn't have. **Data health: share prices** on the Data Explorer page shows how many companies are covered. Without the store the app still runs, just without these prices.
 
 ### Run the tests
 
@@ -150,26 +154,30 @@ One row per macro parameter, with one column per date:
 ## Project structure
 
 ```
-app.py                    # multipage entrypoint (navigation only)
-data_loader.py             # all data loading, reshaping, and derived-metric/screen logic
-pages/
-  data_explorer.py          # per-company exploration page
-  screens.py                 # universe-wide screens page (SSGR, Moats, Nalanda's F, Nalanda Funnel, CCP, Vijay Malik, Vijay Malik Pro, Net-Net, Vantage, Magic Formula)
-  track_record.py             # how each screen's past picks performed (from screen_history/)
-  portfolio.py                # your own portfolio holdings page
-  macro.py                     # macro indicators page (trends, snapshot, CPI basket, PMI status)
-tests/
-  test_data_loader.py        # unit + integration tests, using hand-built synthetic sheets
-  test_history.py            # screen history + overrides tests
-history.py                  # screen-history snapshots and track-record return math
-overrides.py                # resolves every screen's current thresholds from session state
-requirements.txt
-CLAUDE.md                   # detailed architecture notes (formulas, caching, etc.)
+app.py                     # run this: multipage entrypoint (navigation only)
+Raw data.xlsx              # the workbook the app reads (not in the repo)
+Portfolios raw data.xlsx   # your own workbook; the app doesn't read it (not in the repo)
+src/                       # the app's code
+  data_loader.py             # all data loading, reshaping, and derived-metric/screen logic
+  lifecycle.py               # industry life-cycle method and industry map data
+  industry_config.py         # hand-edited list of cyclical industries
+  history.py                 # screen-history snapshots and track-record return math
+  overrides.py               # resolves every screen's current thresholds from session state
+  prices.py                  # share prices from the Market data store (Finance\Market data)
+  charts.py, tables.py, layout.py, reports.py   # display helpers
+  pages/                     # one file per page in the sidebar
+data/                      # files the app generates (not in the repo)
+  universe_cache.csv         # rebuilt by Refresh on the Screens page
+  screen_history/            # monthly snapshots: can't be recreated, so keep them
+reference/                 # side workbooks the app doesn't read (not in the repo)
+Specs/                     # design notes for past changes (not in the repo)
+tests/                     # pytest suite
+CLAUDE.md                  # detailed architecture notes (formulas, caching, etc.)
 ```
 
 For a deeper dive into how each metric and screen is computed, see `CLAUDE.md`.
 
 ## Notes
 
-- Every Excel file (`*.xlsx`, `*.xlsm`, `*.xls`, including `Raw data.xlsx` and Excel's `~$` lock files), the `screen_history/` snapshot folder, and the generated `universe_cache.csv` / `ssgr_screen_cache.csv` are gitignored — they're either personal data or regenerable, not source code.
+- Every Excel file (`*.xlsx`, `*.xlsm`, `*.xls`, including `Raw data.xlsx` and Excel's `~$` lock files), the `data/screen_history/` snapshot folder, and the generated `universe_cache.csv` / `ssgr_screen_cache.csv` are gitignored — they're either personal data or regenerable, not source code.
 - If the workbook's data changes (new year, new companies) or the app's screen logic changes, click **Refresh** on the Screens page to recompute the cache — otherwise a schema mismatch will raise an error.

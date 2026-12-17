@@ -240,4 +240,4 @@ event = st.dataframe(
 )
 if event.selection.rows:
     st.session_state["jump_to_symbol"] = picks.iloc[event.selection.rows[0]]["Symbol"]
-    st.switch_page("pages/data_explorer.py")
+    st.switch_page("src/pages/data_explorer.py")

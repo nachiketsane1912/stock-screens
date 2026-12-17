@@ -21,6 +21,7 @@ from data_loader import (
 )
 from layout import section
 from overrides import resolve_overrides
+from prices import coverage
 from reports import build_company_report_html
 from tables import style_tri_state, tri_state_column_config
 
@@ -33,6 +34,12 @@ TREND_CHARTS = [
 ]
 
 st.title("Stock Fundamentals Explorer")
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def price_coverage(symbols: tuple[str, ...]):
+    return coverage(symbols)
+
 
 try:
     sheets = load_raw()
@@ -54,6 +61,26 @@ else:
 
 st.caption(f"{len(filtered)} of {len(companies)} companies")
 st.dataframe(filtered, use_container_width=True, height=300)
+
+with st.expander("Data health: share prices"):
+    health = price_coverage(tuple(companies["Symbol"].dropna().astype(str)))
+    if health is None:
+        st.caption("No share prices found. Run `fetch_india.bat` in the `Market data` folder to download them.")
+    else:
+        h1, h2, h3 = st.columns(3)
+        h1.metric("Companies with prices", f"{health['with_prices']:,} of {health['companies']:,}")
+        h2.metric("Without prices", f"{len(health['missing']):,}")
+        h3.metric("Prices up to", f"{health['last_date']:%d %b %Y}")
+        st.caption(
+            f"Daily prices start on {health['first_date']:%d %b %Y}; {health['since_start']:,} companies go back that "
+            "far, the rest start later (usually when they listed)."
+        )
+        st.caption(
+            "Companies delisted or merged before December 2026 have no prices here, so backtests over past years look "
+            "better than reality."
+        )
+        if not health["missing"].empty:
+            st.dataframe(health["missing"], use_container_width=True, hide_index=True)
 
 st.header("Company detail")
 

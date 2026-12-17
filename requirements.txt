@@ -4,3 +4,4 @@ openpyxl
 altair
 scipy
 pytest
+pyarrow

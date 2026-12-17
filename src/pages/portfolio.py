@@ -25,9 +25,17 @@ from data_loader import (
     portfolio_weighted_pe,
     risk_parity_weights,
 )
+from prices import holdings_price_history
 from tables import style_diverging, style_tri_state, tri_state_column_config
 
 st.title("Portfolio")
+
+
+@st.cache_data(ttl=600, show_spinner="Reading prices…")
+def load_price_history(sheet: pd.DataFrame | None, symbols: tuple[str, ...]):
+    """Cached because the Optimization sliders rerun the page; ttl so a new price fetch shows up by itself."""
+    return holdings_price_history(sheet, symbols)
+
 
 try:
     sheets = load_raw()
@@ -99,7 +107,7 @@ with holdings_tab:
     )
     if event.selection.rows:
         st.session_state["jump_to_symbol"] = filtered.iloc[event.selection.rows[0]]["Symbol"]
-        st.switch_page("pages/data_explorer.py")
+        st.switch_page("src/pages/data_explorer.py")
 
     section("Allocation")
     allocation = holdings.sort_values("Current Value", ascending=False).set_index("Symbol")["Current Value"]
@@ -229,19 +237,29 @@ with diversification_tab:
 
 with optimization_tab:
     st.subheader("Efficient Frontier")
-    if "Portfolio price history" not in sheets:
+    price_history, sheet_symbols = load_price_history(
+        sheets.get("Portfolio price history"), tuple(holdings["Symbol"].astype(str))
+    )
+    if price_history is None or price_history.empty:
         st.info(
-            "Add an optional `Portfolio price history` sheet to `Raw data.xlsx` (Date + one column of "
-            "weekly closing prices per symbol) to see this."
+            "No prices for your holdings. Run `fetch_india.bat` in the `Market data` folder, or add a "
+            "`Portfolio price history` sheet to `Raw data.xlsx` (Date + one column of weekly closing prices per symbol)."
         )
     else:
         lookback_years = st.slider("Lookback (years)", 1, 10, 5, key="frontier_lookback_years")
-        returns, excluded = portfolio_price_returns(sheets, holdings["Symbol"].tolist(), lookback_years)
+        returns, excluded = portfolio_price_returns(
+            {"Portfolio price history": price_history}, holdings["Symbol"].tolist(), lookback_years
+        )
 
         st.caption(
             f"{len(returns.columns)} of {len(holdings)} holdings have enough weekly price history over the last "
             f"{lookback_years} year(s) to be included below."
         )
+        if sheet_symbols:
+            st.caption(
+                "Prices from the `Portfolio price history` sheet, because the Market data store has none: "
+                f"{', '.join(sheet_symbols)}."
+            )
         if excluded:
             st.caption(f"Excluded for missing/insufficient price history: {', '.join(excluded)}.")
 
