@@ -94,62 +94,6 @@ def render_grouped_bar_chart(
     st.altair_chart(chart, use_container_width=True)
 
 
-def render_bar_chart(series: pd.Series, highlight_top: int = 3, diverging: bool = False) -> None:
-    """Single-series bar chart, sorted descending by value, with a hover
-    tooltip on every bar — replaces st.bar_chart, which can't sort, color by
-    a rule, or show a tooltip, and only draws flat, single-color bars.
-
-    Default coloring is a "podium" look: the top `highlight_top` bars picked
-    out in an accent color against a neutral blue for the rest — for a
-    ranking (Allocation, Industry exposure), where "biggest" is what matters.
-
-    `diverging=True` colors every bar green/red/gray by sign instead (the
-    same status palette `tables.py`'s `style_diverging` already uses for
-    gain/loss *tables*) — for a gain/loss metric like Share Δ, where the
-    sign is what matters, not the rank.
-    """
-    if series.dropna().empty:
-        st.caption("Not enough data")
-        return
-
-    x_field = series.index.name or "Category"
-    frame = (
-        series.rename("Value")
-        .rename_axis(x_field)
-        .reset_index()
-        .sort_values("Value", ascending=False)
-        .reset_index(drop=True)
-    )
-
-    if diverging:
-        frame["Sign"] = frame["Value"].apply(lambda v: "Positive" if v > 0 else ("Negative" if v < 0 else "Flat"))
-        color = alt.Color(
-            "Sign:N",
-            scale=alt.Scale(domain=["Positive", "Negative", "Flat"], range=[STATUS_GOOD, STATUS_CRITICAL, STATUS_MUTED]),
-            legend=None,
-        )
-    else:
-        frame["Highlight"] = frame.index < highlight_top
-        color = alt.Color(
-            "Highlight:N",
-            scale=alt.Scale(domain=[True, False], range=[HIGHLIGHT_COLOR, BASE_COLOR]),
-            legend=None,
-        )
-
-    chart = (
-        alt.Chart(frame)
-        .mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3)
-        .encode(
-            x=alt.X(f"{x_field}:N", title=None, sort="-y"),
-            y=alt.Y("Value:Q", title=None),
-            color=color,
-            tooltip=[x_field, "Value"],
-        )
-        .properties(height=CHART_HEIGHT)
-    )
-    st.altair_chart(chart, use_container_width=True)
-
-
 def render_scatter_chart(
     frame: pd.DataFrame,
     x_field: str,
@@ -837,13 +781,13 @@ ROCE_BAND_COLORS = {
 }
 
 
-def render_roce_band_chart(bands):
-    """One stacked bar: share of portfolio value by ROCE band, over a legend row."""
+def render_band_chart(bands, palette):
+    """One stacked 100% bar: share of portfolio value per band, colored from `palette` (band -> color), over a legend row."""
     if bands.empty or bands["Value share (%)"].isna().all():
         st.caption("Not enough data")
         return
     names = bands["Band"].tolist()
-    colors = [ROCE_BAND_COLORS[name] for name in names]
+    colors = [palette[name] for name in names]
     chart = (
         alt.Chart(bands.assign(Order=range(len(bands))))
         .mark_bar(stroke="white", strokeWidth=2, size=30)
@@ -894,3 +838,53 @@ def render_comparison_trend(frame):
         (lines + points + labels).properties(height=CHART_HEIGHT, padding={"right": 10}).configure_view(strokeWidth=0),
         width="stretch",
     )
+
+
+MARKET_SHARE_COLORS = {"Gaining": "#1E3A5F", "Steady": "#9DB4C8", "Losing": "#C2410C", "No figure": "#DCE0E6"}
+MARKET_LINE_COLOR = "#C05F1C"
+
+
+def render_swing_curve(curve, market_swing, mark=20):
+    """Yearly swing as holdings are added from largest to smallest, against the market index (dashed)."""
+    last = int(curve["Holdings"].max())
+    axis = alt.Axis(title="Number of holdings, largest first", tickMinStep=1, grid=False)
+    x = alt.X("Holdings:Q", scale=alt.Scale(domain=[min(1, last - 1), last], nice=False), axis=axis)
+    y = alt.Y("Swing (%):Q", title=None, scale=alt.Scale(zero=True), axis=alt.Axis(labelExpr="datum.label + '%'", tickCount=5))
+    tooltip = ["Holdings", alt.Tooltip("Swing (%):Q", format=".1f")]
+    layers = [alt.Chart(curve).mark_line(strokeWidth=3, color=SPLIT_DRIVER_COLORS[1]).encode(x=x, y=y, tooltip=tooltip)]
+
+    marks = curve[curve["Holdings"].isin([mark, last] if mark < last else [last])].copy()
+    marks["Label"] = [("All" if k == last else f"{k} holdings") + f": {v:.1f}%" for k, v in zip(marks["Holdings"], marks["Swing (%)"])]
+    layers.append(alt.Chart(marks).mark_point(filled=True, size=90, opacity=1, color=SPLIT_DRIVER_COLORS[1]).encode(x=x, y=y, tooltip=tooltip))
+    for frame, align in ((marks[marks["Holdings"] != last], "left"), (marks[marks["Holdings"] == last], "right")):
+        layers.append(
+            alt.Chart(frame).mark_text(align=align, dy=-16, fontSize=14, fontWeight="bold", color=SPLIT_DRIVER_COLORS[1])
+            .encode(x=x, y=y, text="Label:N")
+        )
+    if pd.notna(market_swing):
+        market = pd.DataFrame({"Holdings": [last], "Swing (%)": [market_swing], "Label": [f"Nifty 50: {market_swing:.1f}%"]})
+        layers.append(alt.Chart(market).mark_rule(strokeDash=[6, 5], strokeWidth=2, color=MARKET_LINE_COLOR).encode(y=y))
+        layers.append(
+            alt.Chart(market).mark_text(align="right", dy=16, fontSize=14, color=MARKET_LINE_COLOR).encode(x=x, y=y, text="Label:N")
+        )
+    st.altair_chart(alt.layer(*layers).properties(height=320).configure_view(strokeWidth=0), width="stretch")
+
+
+def render_sector_comparison(sectors, flag=5.0):
+    """One bar per sector (yours) with a tick for the market, labelled with both. Gaps of `flag` points or more in orange."""
+    frame = sectors.copy()
+    frame["End"] = frame[["You (%)", "Market (%)"]].max(axis=1)
+    frame["Label"] = [f"{you:.1f}%, market {market:.1f}%" for you, market in zip(frame["You (%)"], frame["Market (%)"])]
+    frame["Gap"] = [f"{gap:+.1f}".replace("-", "−") for gap in frame["Difference (pp)"].round(1) + 0.0]
+    frame["Wide"] = frame["Difference (pp)"].abs() >= flag
+    y = alt.Y("Sector:N", sort=frame["Sector"].tolist(), title=None, axis=alt.Axis(labelLimit=260, labelFontSize=14, ticks=False, domain=False, labelPadding=10))
+    scale = alt.Scale(domain=[0, float(frame["End"].max()) * 1.35], nice=False)
+    tooltip = ["Sector", "Holdings", alt.Tooltip("You (%):Q", format=".1f"), alt.Tooltip("Market (%):Q", format=".1f"), alt.Tooltip("Gap:N", title="Difference, points")]
+    base = alt.Chart(frame).encode(y=y, tooltip=tooltip)
+    color = alt.condition("datum.Wide", alt.value("#B23A0A"), alt.value("#5F6473"))
+    chart = alt.layer(
+        base.mark_bar(height=14, color=SPLIT_DRIVER_COLORS[1]).encode(x=alt.X("You (%):Q", scale=scale, axis=None)),
+        base.mark_tick(thickness=3, size=24, color=MARKET_LINE_COLOR).encode(x=alt.X("Market (%):Q", scale=scale)),
+        base.mark_text(align="left", dx=12, fontSize=14).encode(x=alt.X("End:Q", scale=scale), text="Label:N", color=color),
+    ).properties(height=30 * len(frame) + 10).configure_view(strokeWidth=0)
+    st.altair_chart(chart, width="stretch")

@@ -100,6 +100,14 @@ from data_loader import (
     portfolio_roce_bands,
     screen_family_scores,
     value_weighted_median,
+    MARKET_SHARE_BANDS,
+    PORTFOLIO_INDUSTRY_COLUMNS,
+    add_macro_sector,
+    equal_holdings,
+    market_share_band,
+    portfolio_band_summary,
+    portfolio_sector_exposure,
+    portfolio_swings,
 )
 
 
@@ -697,34 +705,6 @@ def test_portfolio_view_pe_nan_when_no_market_sheet():
     result = portfolio_view(sheets)
 
     assert pd.isna(result.iloc[0]["PE"])
-
-
-# --- portfolio_industry_exposure ---------------------------------------------------
-
-def test_portfolio_industry_exposure_groups_and_weights():
-    holdings = pd.DataFrame({
-        "Symbol": ["AAA", "BBB", "CCC"],
-        "Industry": ["Banks", "Banks", "IT"],
-        "Invested": [500.0, 300.0, 200.0],
-        "Current Value": [600.0, 200.0, 200.0],
-        "Gain/Loss": [100.0, -100.0, 0.0],
-    })
-
-    result = portfolio_industry_exposure(holdings)
-
-    assert list(result["Industry"]) == ["Banks", "IT"]  # sorted by Current Value desc
-    banks = result.iloc[0]
-    assert banks["Holdings"] == 2
-    assert banks["Current Value"] == pytest.approx(800.0)
-    assert banks["Weight (%)"] == pytest.approx(80.0)
-    assert banks["Gain (%)"] == pytest.approx(0.0)  # (100 - 100) / 800, not an average of holdings
-    assert result["Weight (%)"].sum() == pytest.approx(100.0)
-
-
-def test_portfolio_industry_exposure_empty_holdings():
-    result = portfolio_industry_exposure(pd.DataFrame(columns=PORTFOLIO_VIEW_COLUMNS))
-
-    assert result.empty
 
 
 # --- build_universe_cache / cache ------------------------------------------------
@@ -4646,3 +4626,112 @@ def test_screen_family_scores_count_true_only():
     overlay["Market Share – Declining"] = True  # not a quality check, so never counted
     scores = screen_family_scores(overlay).iloc[0]
     assert (scores["Moats"], scores["Nalanda's F"], scores["Vijay Malik Pro"]) == (1, 0, 0)
+
+
+# --- portfolio diversification -------------------------------------------------------
+
+def _div_holdings():
+    return pd.DataFrame({
+        "Symbol": ["AAA", "BBB", "CCC"],
+        "Industry": ["Banks", "Finance", "Steel"],
+        "Invested": [400.0, 100.0, 300.0],
+        "Current Value": [500.0, 300.0, 200.0],
+        "Gain/Loss": [100.0, 200.0, -100.0],
+        "Weight (%)": [50.0, 30.0, 20.0],
+    })
+
+
+def _div_industry_sheet():
+    return pd.DataFrame({
+        "Symbol": ["AAA", "BBB"],  # CCC isn't in the sheet
+        "Macro-economic Sector": ["Financial Services", "Financial Services"],
+    })
+
+
+def test_portfolio_swings_of_unrelated_holdings():
+    # Two equal holdings with the same size of move and zero covariance: swing falls by a factor of sqrt(2).
+    returns = pd.DataFrame({"AAA": [0.01, 0.01, -0.01, -0.01], "BBB": [0.01, -0.01, 0.01, -0.01]})
+    holdings = pd.DataFrame({"Symbol": ["AAA", "BBB", "NOPRICE"], "Current Value": [100.0, 100.0, 50.0]})
+    result = portfolio_swings(returns, holdings)
+    alone = returns["AAA"].std() * 52 ** 0.5 * 100
+    assert result["curve"]["Holdings"].tolist() == [1, 2]
+    assert result["curve"]["Swing (%)"].tolist() == pytest.approx([alone, alone / 2 ** 0.5])
+    assert result["swing"] == pytest.approx(alone / 2 ** 0.5)
+    assert result["sources"]["Share of swings (%)"].tolist() == pytest.approx([50.0, 50.0])
+    assert result["covered"] == pytest.approx(80.0)
+    assert pd.isna(result["market_swing"]) and pd.isna(result["market_share"])
+
+
+def test_portfolio_swings_adds_the_largest_holding_first():
+    returns = pd.DataFrame({"AAA": [0.01, -0.01, 0.01], "BBB": [0.04, -0.04, 0.04]})
+    holdings = pd.DataFrame({"Symbol": ["AAA", "BBB"], "Current Value": [100.0, 300.0]})
+    result = portfolio_swings(returns, holdings)
+    assert result["curve"]["Swing (%)"].iloc[0] == pytest.approx(returns["BBB"].std() * 52 ** 0.5 * 100)
+    assert result["sources"]["Symbol"].tolist() == ["BBB", "AAA"]
+    assert result["sources"]["Share of swings (%)"].sum() == pytest.approx(100.0)
+
+
+def test_portfolio_swings_share_with_the_market():
+    dates = pd.date_range("2026-01-01", periods=5, freq="7D")
+    market = pd.Series([100.0, 110.0, 99.0, 108.9, 98.01], index=dates)  # +10%, -10%, +10%, -10%
+    index = market.pct_change().dropna()
+    holdings = pd.DataFrame({"Symbol": ["AAA"], "Current Value": [1.0]})
+    follows = portfolio_swings(pd.DataFrame({"AAA": index * 2}), holdings, market)
+    assert follows["market_share"] == pytest.approx(100.0)
+    assert follows["market_swing"] == pytest.approx(index.std() * 52 ** 0.5 * 100)
+    unrelated = pd.DataFrame({"AAA": [0.01, 0.01, -0.01, -0.01]}, index=index.index)
+    assert portfolio_swings(unrelated, holdings, market)["market_share"] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_portfolio_swings_without_prices_is_none():
+    returns = pd.DataFrame({"OTHER": [0.01, -0.01]})
+    assert portfolio_swings(returns, pd.DataFrame({"Symbol": ["AAA"], "Current Value": [1.0]})) is None
+
+
+def test_equal_holdings():
+    assert equal_holdings(pd.Series([10.0] * 4)) == pytest.approx(4.0)
+    assert equal_holdings(pd.Series([50.0, 25.0, 25.0, 0.0])) == pytest.approx(1 / 0.375)
+    assert pd.isna(equal_holdings(pd.Series([0.0])))
+
+
+def test_portfolio_sector_exposure_against_the_market():
+    universe = pd.DataFrame({
+        "Macro-economic Sector": ["Financial Services", "Industrials", "Diversified", "Industrials"],
+        "Market Cap (Cr)": [400.0, 500.0, 5.0, 95.0],
+    })
+    holdings = add_macro_sector(_div_holdings(), _div_industry_sheet())
+    result = portfolio_sector_exposure(holdings, universe).set_index("Sector")
+    # Industrials isn't held but is large; Diversified isn't held and is under 1% of the market, so it's left out.
+    assert result.index.tolist() == ["Financial Services", "Unknown", "Industrials"]
+    assert result["Holdings"].tolist() == [2, 1, 0]
+    assert result["You (%)"].tolist() == pytest.approx([80, 20, 0])
+    assert result["Market (%)"].tolist() == pytest.approx([40, 0, 59.5])
+    assert result["Difference (pp)"].tolist() == pytest.approx([40, 20, -59.5])
+
+
+def test_portfolio_industry_exposure_groups_and_weights():
+    holdings = add_macro_sector(_div_holdings().assign(Industry=["Banks", "Steel", "Banks"]), _div_industry_sheet())
+    result = portfolio_industry_exposure(holdings)
+    assert list(result.columns) == PORTFOLIO_INDUSTRY_COLUMNS
+    banks = result.iloc[0]
+    assert (banks["Industry"], banks["Sector"], banks["Holdings"]) == ("Banks", "Financial Services", 2)
+    assert banks["Weight (%)"] == pytest.approx(70.0)
+    assert banks["Gain/Loss"] == 0.0 and banks["Gain (%)"] == 0.0  # 700 invested, 700 now
+    assert result.iloc[1]["Gain (%)"] == pytest.approx(200.0)
+
+
+def test_portfolio_industry_exposure_empty_holdings():
+    result = portfolio_industry_exposure(pd.DataFrame(columns=PORTFOLIO_VIEW_COLUMNS))
+    assert result.empty and list(result.columns) == PORTFOLIO_INDUSTRY_COLUMNS
+
+
+def test_market_share_bands_and_summary():
+    change = pd.Series([1.0, 1.01, -1.0, -1.01, float("nan")])
+    band = market_share_band(change)
+    assert band.tolist() == ["Steady", "Gaining", "Steady", "Losing", "No figure"]  # exactly 1 point is steady
+    frame = pd.DataFrame({"Symbol": list("abcde"), "Current Value": [10.0, 40.0, 10.0, 15.0, 25.0], "Band": band})
+    summary = portfolio_band_summary(frame, MARKET_SHARE_BANDS)
+    assert summary["Band"].tolist() == MARKET_SHARE_BANDS
+    assert summary["Holdings"].tolist() == [1, 2, 1, 1]
+    assert summary["Value share (%)"].tolist() == pytest.approx([40, 20, 15, 25])
+    assert portfolio_band_summary(frame[frame["Band"] == "Losing"], MARKET_SHARE_BANDS)["Band"].tolist() == ["Losing"]

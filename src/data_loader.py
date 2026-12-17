@@ -1326,40 +1326,6 @@ def portfolio_size_summary(holdings, top=10, cutoff=1.0):
     return grouped.rename_axis("Size").reset_index()
 
 
-PORTFOLIO_INDUSTRY_COLUMNS = ["Industry", "Holdings", "Current Value", "Weight (%)", "Gain (%)"]
-
-
-def portfolio_industry_exposure(holdings: pd.DataFrame) -> pd.DataFrame:
-    """One row per Industry across the portfolio: number of holdings, summed
-    Current Value, that Industry's share of the portfolio's total Current Value
-    (`Weight (%)`), and its combined `Gain (%)` (summed Gain/Loss over summed
-    Invested — not an average of each holding's own Gain (%)). Sorted by
-    Current Value descending. Empty (with PORTFOLIO_INDUSTRY_COLUMNS) if
-    `holdings` is empty.
-    """
-    if holdings.empty:
-        return pd.DataFrame(columns=PORTFOLIO_INDUSTRY_COLUMNS)
-
-    grouped = holdings.groupby("Industry", as_index=False).agg(
-        Holdings=("Symbol", "count"),
-        **{
-            "Current Value": ("Current Value", "sum"),
-            "Invested": ("Invested", "sum"),
-            "Gain/Loss": ("Gain/Loss", "sum"),
-        },
-    )
-
-    total_value = grouped["Current Value"].sum()
-    if pd.notna(total_value) and total_value != 0:
-        grouped["Weight (%)"] = (grouped["Current Value"] / total_value * 100).round(2)
-    else:
-        grouped["Weight (%)"] = float("nan")
-    grouped["Gain (%)"] = (_safe_divide(grouped["Gain/Loss"], grouped["Invested"]) * 100).round(2)
-
-    grouped = grouped.sort_values("Current Value", ascending=False).reset_index(drop=True)
-    return grouped[PORTFOLIO_INDUSTRY_COLUMNS]
-
-
 # label, universe column, higher is better, number format, shown for financials too.
 # ROCE, margins before interest, debt and liquidity ratios don't mean anything for a lender.
 PORTFOLIO_QUALITY_METRICS = [
@@ -2568,6 +2534,131 @@ def portfolio_current_weights(returns: pd.DataFrame, holdings: pd.DataFrame) -> 
     if included.empty or not included_value:
         return pd.Series(0.0, index=returns.columns)
     return (included.set_index("Symbol")["Current Value"] / included_value).reindex(returns.columns, fill_value=0.0)
+
+
+def portfolio_swings(returns: pd.DataFrame, holdings: pd.DataFrame, market: pd.Series | None = None) -> dict | None:
+    """How much today's portfolio would have moved, from weekly `returns` (portfolio_price_returns()).
+
+    "Swing" = annualized standard deviation, in %. Today's weights are applied to past weeks, and covariances use every
+    week a pair of holdings has in common. Returns None with no usable returns, else:
+      curve     - frame: Holdings (1..n, largest first), Swing (%) of the k largest on their own
+      swing     - the whole portfolio's
+      sources   - frame: Symbol, Weight (%), Share of swings (%), largest source first (shares add up to 100)
+      covered   - % of the portfolio's value these holdings make up
+      market_swing, market_share - the market index's own swing, and the % of the portfolio's variance that moves with
+                  it (R²); NaN without `market` (weekly closes)
+    """
+    weights = portfolio_current_weights(returns, holdings)
+    weights = weights[weights > 0].sort_values(ascending=False, kind="stable")
+    if weights.empty:
+        return None
+    moves = returns[weights.index]
+    cov = moves.cov() * 52
+    cov = cov.fillna(0.0)  # two holdings with no common weeks
+    matrix, w = cov.to_numpy(), weights.to_numpy()
+
+    swings = []
+    for k in range(1, len(w) + 1):
+        part = w[:k] / w[:k].sum()
+        swings.append(max(float(part @ matrix[:k, :k] @ part), 0.0) ** 0.5 * 100)
+    variance = float(w @ matrix @ w)
+    share = w * (matrix @ w) / variance * 100 if variance > 0 else w * float("nan")
+
+    market_swing = market_share = float("nan")
+    if market is not None:
+        index = market.pct_change(fill_method=None).reindex(moves.index)
+        if index.notna().sum() > 2 and index.var() > 0 and variance > 0:
+            market_swing = float((index.var() * 52) ** 0.5 * 100)
+            beta = float((moves.apply(lambda col: col.cov(index)).fillna(0.0).to_numpy() * w).sum() / index.var())
+            market_share = min(beta ** 2 * index.var() * 52 / variance * 100, 100.0)
+
+    total = holdings["Current Value"].sum()
+    return {
+        "curve": pd.DataFrame({"Holdings": range(1, len(w) + 1), "Swing (%)": swings}),
+        "swing": swings[-1],
+        "sources": pd.DataFrame({"Symbol": weights.index, "Weight (%)": w * 100, "Share of swings (%)": share})
+        .sort_values("Share of swings (%)", ascending=False).reset_index(drop=True),
+        "covered": float(holdings.loc[holdings["Symbol"].isin(weights.index), "Current Value"].sum() / total * 100),
+        "market_swing": market_swing,
+        "market_share": market_share,
+    }
+
+
+def equal_holdings(values: pd.Series) -> float:
+    """How many equal-sized holdings would be as spread out as `values` (1 / sum of squared weights)."""
+    values = values[values > 0]
+    return float(values.sum() ** 2 / (values ** 2).sum()) if len(values) else float("nan")
+
+
+def add_macro_sector(holdings: pd.DataFrame, industry_sheet: pd.DataFrame) -> pd.DataFrame:
+    """`holdings` plus its `Macro-economic Sector`, from the Industry sheet ("Unknown" if unmatched)."""
+    lookup = industry_sheet.drop_duplicates("Symbol").set_index("Symbol")["Macro-economic Sector"]
+    return holdings.assign(**{"Macro-economic Sector": holdings["Symbol"].map(lookup).fillna("Unknown")})
+
+
+def portfolio_sector_exposure(holdings: pd.DataFrame, universe: pd.DataFrame) -> pd.DataFrame:
+    """Per macro sector: Holdings, You (%), Market (%) (share of all listed companies' market cap), Difference (pp).
+    Sectors not held are included when they are at least 1% of the market. Largest of yours first.
+    `holdings` comes from add_macro_sector(), `universe` from merge_market_data()."""
+    column = "Macro-economic Sector"
+    caps = universe.groupby(column)["Market Cap (Cr)"].sum()
+    caps = caps / caps.sum() * 100 if caps.sum() else caps * float("nan")
+    grouped = holdings.groupby(column).agg(Holdings=("Symbol", "count"), value=("Current Value", "sum"))
+    total = grouped["value"].sum()
+    result = pd.DataFrame({
+        "Holdings": grouped["Holdings"],
+        "You (%)": grouped["value"] / total * 100 if total else float("nan"),
+        "Market (%)": caps,
+    })
+    result["Holdings"] = result["Holdings"].fillna(0).astype(int)
+    result["You (%)"] = result["You (%)"].fillna(0.0)
+    result["Market (%)"] = result["Market (%)"].fillna(0.0)
+    result["Difference (pp)"] = result["You (%)"] - result["Market (%)"]
+    result = result[(result["Holdings"] > 0) | (result["Market (%)"] >= 1)]
+    return result.sort_values("You (%)", ascending=False).rename_axis("Sector").reset_index()
+
+
+PORTFOLIO_INDUSTRY_COLUMNS = ["Industry", "Sector", "Holdings", "Current Value", "Weight (%)", "Gain/Loss", "Gain (%)"]
+
+
+def portfolio_industry_exposure(holdings: pd.DataFrame) -> pd.DataFrame:
+    """One row per Industry: its macro sector, number of holdings, summed Current Value and Gain/Loss, share of the
+    portfolio (`Weight (%)`) and combined `Gain (%)` (summed Gain/Loss over summed Invested, not an average of each
+    holding's own). Largest first. `holdings` comes from add_macro_sector()."""
+    if holdings.empty:
+        return pd.DataFrame(columns=PORTFOLIO_INDUSTRY_COLUMNS)
+    grouped = holdings.groupby("Industry", as_index=False).agg(**{
+        "Sector": ("Macro-economic Sector", "first"),
+        "Holdings": ("Symbol", "count"),
+        "Current Value": ("Current Value", "sum"),
+        "Invested": ("Invested", "sum"),
+        "Gain/Loss": ("Gain/Loss", "sum"),
+    })
+    total = grouped["Current Value"].sum()
+    grouped["Weight (%)"] = grouped["Current Value"] / total * 100 if pd.notna(total) and total != 0 else float("nan")
+    grouped["Gain (%)"] = _safe_divide(grouped["Gain/Loss"], grouped["Invested"]) * 100
+    return grouped.sort_values("Current Value", ascending=False).reset_index(drop=True)[PORTFOLIO_INDUSTRY_COLUMNS]
+
+
+MARKET_SHARE_BANDS = ["Gaining", "Steady", "Losing", "No figure"]
+
+
+def market_share_band(change: pd.Series, gaining: float = 1.0, losing: float = -1.0) -> pd.Series:
+    """MARKET_SHARE_BANDS label per `Share Δ (pp)`: above `gaining`, below `losing`, or in between."""
+    band = pd.Series("Steady", index=change.index)
+    band[change > gaining] = "Gaining"
+    band[change < losing] = "Losing"
+    band[change.isna()] = "No figure"
+    return band
+
+
+def portfolio_band_summary(frame: pd.DataFrame, order: list[str]) -> pd.DataFrame:
+    """Holdings and share of value per non-empty `Band`, in `order`."""
+    total = frame["Current Value"].sum()
+    grouped = frame.groupby("Band").agg(Holdings=("Symbol", "count"), value=("Current Value", "sum"))
+    grouped = grouped.reindex([band for band in order if band in grouped.index])
+    grouped["Value share (%)"] = grouped["value"] / total * 100 if total else float("nan")
+    return grouped[["Holdings", "Value share (%)"]].rename_axis("Band").reset_index()
 
 
 def portfolio_frontier_point(

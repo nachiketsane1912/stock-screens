@@ -95,3 +95,16 @@ def test_coverage(fake_store):
     assert c["missing"]["Symbol"].tolist() == ["ODD", "LATER"]
     assert c["missing"]["Reason"].iloc[0] == "renamed" and c["missing"]["Reason"].iloc[1].startswith("not fetched yet")
     assert c["first_date"] == pd.Timestamp("2024-01-01") and c["last_date"] == pd.Timestamp("2024-03-26")
+
+
+def test_market_weekly_from_the_store_or_the_sheet(fake_store, monkeypatch):
+    weekly = prices.market_weekly(None)
+    assert weekly.index.tolist() == pd.date_range("2024-01-04", "2024-03-21", freq="7D").tolist()
+    assert (weekly == 1.0).all()
+
+    # Without a store: the sheet's own dates, so they match holdings_price_history() even in a holiday week.
+    monkeypatch.setattr(prices, "store", None)
+    dates = pd.to_datetime(["2024-01-04", "2024-01-10", "2024-01-18"])
+    sheet = pd.DataFrame({"Date": dates, "NIFTY 50": [10.0, 11.0, 12.0]})
+    assert prices.market_weekly(sheet).index.tolist() == dates.tolist()
+    assert prices.market_weekly(sheet.drop(columns="NIFTY 50")) is None and prices.market_weekly(None) is None

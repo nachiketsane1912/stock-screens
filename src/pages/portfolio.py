@@ -2,26 +2,34 @@ import pandas as pd
 import streamlit as st
 
 from charts import (
-    render_bar_chart,
+    MARKET_SHARE_COLORS,
+    ROCE_BAND_COLORS,
+    render_band_chart,
     render_comparison_trend,
     render_frontier_chart,
     render_gain_split_chart,
-    render_roce_band_chart,
+    render_sector_comparison,
+    render_swing_curve,
 )
 from layout import section
 from overrides import resolve_overrides
 from data_loader import (
+    MARKET_SHARE_BANDS,
     SIZE_BANDS,
+    add_macro_sector,
     annual_period_labels,
     annualized_mean_covariance,
     efficient_frontier_from_returns,
+    equal_holdings,
     load_raw,
     load_universe_cache,
+    market_share_band,
     mask_negative_net_worth,
     merge_market_data,
     merge_ownership_data,
     minimum_variance_weights,
     optimal_shrinkage_intensity,
+    portfolio_band_summary,
     portfolio_earnings_pe,
     portfolio_gain_split,
     portfolio_current_weights,
@@ -33,17 +41,22 @@ from data_loader import (
     portfolio_quality_table,
     portfolio_quality_trend,
     portfolio_roce_bands,
+    portfolio_sector_exposure,
     portfolio_screen_overlay,
     portfolio_size_band,
     portfolio_size_summary,
+    portfolio_swings,
     portfolio_view,
     risk_parity_weights,
     screen_family_scores,
 )
-from prices import holdings_price_history
+from prices import holdings_price_history, market_weekly
 from tables import inr, inr_short, style_diverging, style_tri_state, tri_state_column_config
 
 HIGH_PE = 100  # PE above this is highlighted in the Holdings table
+SWING_YEARS = 3  # price window behind the Diversification tab's swing figures
+SWING_MARK = 20  # "your 20 largest holdings"
+SHARE_BAND_STYLE = {"Gaining": "color: #0ca30c; font-weight: 600", "Losing": "color: #d03b3b; font-weight: 600"}
 
 
 def percent(value):
@@ -102,6 +115,11 @@ st.title("Portfolio")
 def load_price_history(sheet: pd.DataFrame | None, symbols: tuple[str, ...]):
     """Cached because the Optimization sliders rerun the page; ttl so a new price fetch shows up by itself."""
     return holdings_price_history(sheet, symbols)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def load_market_weekly(sheet: pd.DataFrame | None):
+    return market_weekly(sheet)
 
 
 try:
@@ -242,7 +260,7 @@ with quality_tab:
         st.subheader(quality_headline(companies))
         st.caption("ROCE in the latest year, leaving out financials. Half of the remaining money is in companies above your figure.")
         bands = portfolio_roce_bands(quality)
-        render_roce_band_chart(bands)
+        render_band_chart(bands, ROCE_BAND_COLORS)
         weak = bands[bands["Band"] == "Below 10%"]
         if not weak.empty:
             weak = weak.iloc[0]
@@ -349,56 +367,147 @@ with quality_tab:
             )
 
 with diversification_tab:
-    st.subheader("Industry exposure")
-    exposure = portfolio_industry_exposure(holdings)
-    top = exposure.iloc[0]
-    e1, e2 = st.columns(2)
-    e1.metric("Industries", f"{len(exposure)}")
-    e2.metric("Largest industry", f"{top['Industry']} ({top['Weight (%)']:.1f}%)" if pd.notna(top["Weight (%)"]) else "—")
-    render_bar_chart(exposure.set_index("Industry")["Weight (%)"])
-    exposure_styler = exposure.style.format(
-        {"Current Value": "{:,.2f}", "Weight (%)": "{:.2f}", "Gain (%)": "{:.2f}"}, na_rep="—"
+    sector_holdings = add_macro_sector(holdings, sheets["Industry"])
+    price_history, _ = load_price_history(sheets.get("Portfolio price history"), tuple(holdings["Symbol"].astype(str)))
+    swing_returns, swing_excluded = portfolio_price_returns(
+        {"Portfolio price history": price_history}, holdings["Symbol"].tolist(), SWING_YEARS
     )
-    st.dataframe(
-        style_diverging(exposure_styler, ["Gain (%)"]),
-        use_container_width=True,
-        hide_index=True,
+    swings = None if swing_returns.empty else portfolio_swings(
+        swing_returns, holdings, load_market_weekly(sheets.get("Portfolio price history"))
     )
 
-    section("Market share")
+    if swings is None:
+        st.subheader("How spread you are")
+        st.info("No prices for your holdings. Run `fetch_india.bat` in the `Market data` folder.")
+        st.metric("Equal-sized holdings", f"{equal_holdings(holdings['Current Value']):.0f}",
+                  help=f"Your {len(holdings)} holdings are as spread out as this many equal ones.")
+    else:
+        curve, count = swings["curve"], len(swings["curve"])
+        if count > SWING_MARK:
+            st.subheader(
+                f"Your {SWING_MARK} largest holdings would have swung {curve['Swing (%)'].iloc[SWING_MARK - 1]:.1f}% a year; "
+                f"all {count} together, {swings['swing']:.1f}%"
+            )
+        else:
+            st.subheader(f"Your holdings would have swung {swings['swing']:.1f}% a year")
+        chart_col, fact_col = st.columns([2.6, 1], gap="large")
+        with chart_col:
+            render_swing_curve(curve, swings["market_swing"], SWING_MARK)
+            caption = (
+                f"Yearly swing: how far the value typically moves in a year. Weekly prices over the last {SWING_YEARS} years, at "
+                f"today's weights. Covers {count} holdings, {swings['covered']:.0f}% of value. The past, not a forecast."
+            )
+            left_out = holdings[holdings["Symbol"].isin(swing_excluded)].nlargest(3, "Current Value")["Symbol"].tolist()
+            if left_out:
+                caption += f" Largest left out for missing or short price history: {', '.join(left_out)}."
+            st.caption(caption)
+        with fact_col:
+            source = swings["sources"].iloc[0]
+            st.metric("Equal-sized holdings", f"{equal_holdings(holdings['Current Value']):.0f}",
+                      help=f"Your {len(holdings)} holdings are as spread out as this many equal ones.")
+            st.metric("Swings shared with the Nifty 50",
+                      "—" if pd.isna(swings["market_share"]) else f"{swings['market_share']:.0f}%",
+                      help="The part that comes from the market as a whole. Owning more stocks can't remove it.")
+            st.metric("Largest source of swings", f"{source['Symbol']}, {source['Share of swings (%)']:.0f}%",
+                      help=f"It is {source['Weight (%)']:.0f}% of the value measured here.")
+
     if universe is None:
+        section("You against the market")
         st.info("Open the Screens page once to build the fundamentals cache.")
     else:
-        # Reads the same "_saved" shadow keys the Market Share tab's own widgets
-        # copy themselves into — same cross-page-sync pattern as the Screens
-        # section above, so these counts always match whatever the Screens page
-        # currently has configured.
-        ms_growing_threshold = st.session_state.get("market_share_growing_threshold_saved", 1.0)
-        ms_declining_threshold = st.session_state.get("market_share_declining_threshold_saved", -1.0)
-
-        holding_share = portfolio_market_share(holdings, universe)
-        growing_count = (holding_share["Share Δ (pp)"] > ms_growing_threshold).sum()
-        declining_count = (holding_share["Share Δ (pp)"] < ms_declining_threshold).sum()
-
-        s1, s2 = st.columns(2)
-        s1.metric("Holdings gaining share", f"{growing_count}")
-        s2.metric("Holdings losing share", f"{declining_count}")
+        sectors = portfolio_sector_exposure(sector_holdings, universe)
+        widest = sectors.loc[sectors["Difference (pp)"].idxmax()]
+        lowest = sectors.loc[sectors["Difference (pp)"].idxmin()]
+        section(f"{widest['Sector']}: {widest['You (%)']:.0f}% of your value, {widest['Market (%)']:.0f}% of the market")
         st.caption(
-            f"Gaining = Share Δ above {ms_growing_threshold:+.2f}pp, losing = below {ms_declining_threshold:+.2f}pp "
-            "(the Market Share tab's current thresholds), within each holding's own Basic Industry."
+            f"Bars are your share of value; the orange tick is all listed companies by market value. Your largest gap the other "
+            f"way is {lowest['Sector']}: {lowest['You (%)']:.0f}% against {lowest['Market (%)']:.0f}%. Orange text marks a gap of "
+            "5 points or more."
         )
+        render_sector_comparison(sectors)
 
-        chart_series = holding_share.dropna(subset=["Share Δ (pp)"]).set_index("Symbol")["Share Δ (pp)"]
-        render_bar_chart(chart_series, diverging=True)
+    industries = portfolio_industry_exposure(sector_holdings)
+    small = industries[industries["Weight (%)"] < 1]
+    if small.empty:
+        section("Industries")
+    else:
+        section(f"{len(small)} of your {len(industries)} industries are under 1% each, {small['Weight (%)'].sum():.0f}% in all")
+    sector_pick = st.selectbox(
+        "Sector", ["All sectors", *dict.fromkeys(industries["Sector"])], key="portfolio_industry_sector", width=320
+    )
+    if sector_pick != "All sectors":
+        industries = industries[industries["Sector"] == sector_pick]
+    largest_industry = float(portfolio_industry_exposure(sector_holdings)["Weight (%)"].max())
+    st.dataframe(
+        style_diverging(
+            industries.style.format({
+                "Current Value": inr, "Gain/Loss": lambda v: inr(v, signed=True), "Gain (%)": percent,
+            }, na_rep="—"),
+            ["Gain/Loss", "Gain (%)"],
+        ),
+        width="stretch", height="content" if len(industries) <= 12 else 520, row_height=40, hide_index=True, placeholder="—",
+        column_config={
+            "Current Value": st.column_config.NumberColumn("Value"),
+            "Weight (%)": st.column_config.ProgressColumn(
+                "Weight", format="%.1f%%", min_value=0, max_value=largest_industry, color="#9DB4C8"
+            ),
+        },
+    )
 
-        share_styler = holding_share.style.format(
-            {"Current Share (%)": "{:.2f}", "Share Δ (pp)": "{:.2f}"}, na_rep="—"
+    if universe is None:
+        section("Market share")
+        st.info("Open the Screens page once to build the fundamentals cache.")
+    else:
+        # Reads the same "_saved" shadow keys the Market Share tab's own widgets copy themselves into, so the
+        # cut-offs always match whatever the Screens page currently has configured.
+        ms_gaining = st.session_state.get("market_share_growing_threshold_saved", 1.0)
+        ms_losing = st.session_state.get("market_share_declining_threshold_saved", -1.0)
+        shares = portfolio_market_share(holdings, universe).merge(
+            holdings[["Symbol", "Current Value", "Weight (%)"]], on="Symbol"
         )
-        st.dataframe(
-            style_diverging(share_styler, ["Share Δ (pp)"]),
-            use_container_width=True,
-            hide_index=True,
+        shares["Band"] = market_share_band(shares["Share Δ (pp)"], ms_gaining, ms_losing)
+        share_bands = portfolio_band_summary(shares, MARKET_SHARE_BANDS)
+        by_band = share_bands.set_index("Band")["Value share (%)"]
+        section(
+            f"{by_band.get('Gaining', 0):.0f}% of your money is in companies gaining market share, "
+            f"{by_band.get('Losing', 0):.0f}% in companies losing it"
         )
+        st.caption(
+            "Share of sales within each company's own Basic Industry: the last 3 years against the 3 before. Gaining means a "
+            f"change above {ms_gaining:+.1f} points, losing below {ms_losing:+.1f} (the Market Share tab's settings). "
+            "A merger can look like a gain, and a demerger like a loss.".replace("-", "−", 1)
+        )
+        render_band_chart(share_bands, MARKET_SHARE_COLORS)
+        share_pick = st.segmented_control(
+            "Market share", ["All", *share_bands["Band"]], default="All", required=True, label_visibility="collapsed",
+            key="portfolio_market_share_band",
+        )
+        if share_pick != "All":
+            shares = shares[shares["Band"] == share_pick]
+        shares = shares.sort_values("Current Value", ascending=False).reset_index(drop=True)
+        st.caption(f"{len(shares)} of {len(holdings)} holdings")
+        share_table = shares[["Symbol", "Basic Industry", "Weight (%)", "Current Share (%)", "Share Δ (pp)"]]
+        share_event = st.dataframe(
+            share_table.style.format({
+                "Current Share (%)": "{:.1f}%", "Share Δ (pp)": lambda v: f"{v:+.1f}".replace("-", "−"),
+            }, na_rep="—").apply(
+                lambda _: [SHARE_BAND_STYLE.get(band, "") for band in shares["Band"]], subset=["Share Δ (pp)"]
+            ),
+            width="stretch", height="content" if len(shares) <= 12 else 520, row_height=40, hide_index=True, placeholder="—",
+            on_select="rerun", selection_mode="single-row", key=f"portfolio_market_share_table_{share_pick}",
+            column_config={
+                "Basic Industry": st.column_config.TextColumn("Compared with"),
+                "Weight (%)": st.column_config.ProgressColumn(
+                    "Weight", format="%.1f%%", min_value=0, max_value=float(holdings["Weight (%)"].max()), color="#9DB4C8"
+                ),
+                "Current Share (%)": st.column_config.NumberColumn("Market share"),
+                "Share Δ (pp)": st.column_config.NumberColumn("Change, points"),
+            },
+        )
+        if share_event.selection.rows:
+            st.session_state["jump_to_symbol"] = share_table.iloc[share_event.selection.rows[0]]["Symbol"]
+            st.switch_page("src/pages/data_explorer.py")
+        st.caption('"No figure" means too few listed companies in that industry, or too little sales history, to compare.')
 
 with optimization_tab:
     st.subheader("Efficient Frontier")

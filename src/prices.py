@@ -98,6 +98,24 @@ def holdings_price_history(
     return weekly.rename_axis("Date").reset_index(), fallback
 
 
+def market_weekly(sheet: pd.DataFrame | None) -> pd.Series | None:
+    """Weekly closes of MARKET_INDEX, on the same dates as holdings_price_history(): from the store, or from the
+    `Portfolio price history` sheet's own MARKET_INDEX column. None if neither has it."""
+    if store_available() and store_paths.index_file(MARKET_INDEX).exists():
+        daily = store.index(MARKET_INDEX)["close"]
+        weekly = _weekly(daily)
+        return weekly[weekly.index <= daily.index.max()].dropna()
+    if sheet is None or MARKET_INDEX not in sheet.columns:
+        return None
+    old = sheet[["Date", MARKET_INDEX]].copy()
+    old["Date"] = pd.to_datetime(old["Date"], errors="coerce")
+    old = old.dropna(subset=["Date"]).sort_values("Date").set_index("Date")[MARKET_INDEX]
+    old = pd.to_numeric(old, errors="coerce")
+    # Without a store, holdings_price_history() returns the sheet with its own dates (a week whose Thursday was a holiday
+    # is dated another day), so the index must keep them too or those weeks won't line up.
+    return (_weekly(old) if store_available() else old).dropna()
+
+
 # ---------------------------------------------------------------- Data health
 
 
