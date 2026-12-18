@@ -1,4 +1,5 @@
 import html
+import math
 
 import altair as alt
 import pandas as pd
@@ -887,4 +888,65 @@ def render_sector_comparison(sectors, flag=5.0):
         base.mark_tick(thickness=3, size=24, color=MARKET_LINE_COLOR).encode(x=alt.X("Market (%):Q", scale=scale)),
         base.mark_text(align="left", dx=12, fontSize=14).encode(x=alt.X("End:Q", scale=scale), text="Label:N", color=color),
     ).properties(height=30 * len(frame) + 10).configure_view(strokeWidth=0)
+    st.altair_chart(chart, width="stretch")
+
+
+def render_calmer_curve(curve, chosen, move):
+    """Yearly swing by share moved or added. `curve`: Move (%), Swing (%), How. `chosen` is drawn solid, the other dashed,
+    with a dot at `move` (%)."""
+    names = list(dict.fromkeys(curve["How"]))
+    colors = [SPLIT_DRIVER_COLORS[1] if name == chosen else "#7A8494" for name in names]
+    low, high = curve["Swing (%)"].min(), curve["Swing (%)"].max()
+    x = alt.X("Move (%):Q", title="Share of the portfolio moved or added", scale=alt.Scale(nice=False), axis=alt.Axis(labelExpr="datum.label + '%'", grid=False))
+    y = alt.Y("Swing (%):Q", title=None, scale=alt.Scale(domain=[math.floor(low - 1), math.ceil(high + 0.5)]), axis=alt.Axis(labelExpr="datum.label + '%'", tickCount=5))
+    color = alt.Color("How:N", scale=alt.Scale(domain=names, range=colors), legend=None)
+    dash = alt.StrokeDash("How:N", scale=alt.Scale(domain=names, range=[[1, 0] if name == chosen else [6, 5] for name in names]), legend=None)
+    tooltip = ["How", "Move (%)", alt.Tooltip("Swing (%):Q", format=".1f")]
+    ends = curve.sort_values("Move (%)").groupby("How", as_index=False).tail(1)
+    dot = curve[(curve["How"] == chosen) & (curve["Move (%)"] == move)].assign(Label=lambda f: [f"{v:.1f}%" for v in f["Swing (%)"]])
+    chart = alt.layer(
+        alt.Chart(curve).mark_line(strokeWidth=3).encode(x=x, y=y, color=color, strokeDash=dash, tooltip=tooltip),
+        alt.Chart(ends).mark_text(align="left", dx=10, fontSize=14).encode(x=x, y=y, text="How:N", color=color),
+        alt.Chart(dot).mark_point(filled=True, size=130, opacity=1, color="#C2410C").encode(x=x, y=y, tooltip=tooltip),
+        alt.Chart(dot).mark_text(dy=22, fontSize=15, fontWeight="bold", color="#B23A0A").encode(x=x, y=y, text="Label:N"),
+    ).properties(height=300, padding={"right": 10}).configure_view(strokeWidth=0)
+    st.altair_chart(chart, width="stretch")
+
+
+def render_backtest_swings(tests):
+    """One row per test year: swing after moving (dark) against left alone (grey)."""
+    frame = tests.assign(Year=tests["Start"].dt.year.astype(str))
+    frame["Right"] = frame[["Swing left alone (%)", "Swing after moving (%)"]].max(axis=1)
+    frame["Label"] = [f"{b:.1f}% from {a:.1f}%" for a, b in zip(frame["Swing left alone (%)"], frame["Swing after moving (%)"])]
+    long = frame.melt(id_vars=["Year"], value_vars=["Swing left alone (%)", "Swing after moving (%)"], var_name="Portfolio", value_name="Swing")
+    long["Portfolio"] = long["Portfolio"].map({"Swing left alone (%)": "Left alone", "Swing after moving (%)": "After moving"})
+    scale = alt.Scale(domain=[0, float(frame["Right"].max()) * 1.35], nice=False)
+    y = alt.Y("Year:N", title=None, sort=frame["Year"].tolist(), axis=alt.Axis(ticks=False, domain=False, labelFontSize=14, labelPadding=10))
+    axis = alt.Axis(title=None, labelExpr="datum.label + '%'", tickCount=5)
+    names = ["After moving", "Left alone"]
+    chart = alt.layer(
+        alt.Chart(frame).mark_rule(strokeWidth=4, color="#9DB4C8").encode(
+            y=y, x=alt.X("Swing after moving (%):Q", scale=scale, axis=axis), x2="Swing left alone (%):Q"),
+        alt.Chart(long).mark_point(filled=True, size=130, opacity=1).encode(
+            y=y, x=alt.X("Swing:Q", scale=scale, axis=axis), tooltip=["Year", "Portfolio", alt.Tooltip("Swing:Q", format=".1f")],
+            color=alt.Color("Portfolio:N", title=None, scale=alt.Scale(domain=names, range=[SPLIT_DRIVER_COLORS[1], "#8A94A3"]), legend=alt.Legend(orient="top"))),
+        alt.Chart(frame).mark_text(align="left", dx=14, fontSize=13, color="#5F6473").encode(y=y, x=alt.X("Right:Q", scale=scale, axis=axis), text="Label:N"),
+    ).properties(height=36 * len(frame) + 40).configure_view(strokeWidth=0)
+    st.altair_chart(chart, width="stretch")
+
+
+def render_promised_delivered(frame):
+    """Two bars per approach. `frame`: Approach, Measure ("Promised"/"Delivered"), Return (%)."""
+    approaches = list(dict.fromkeys(frame["Approach"]))
+    frame = frame.assign(Label=[f"{v:.0f}%" for v in frame["Return (%)"]])
+    y = alt.Y("Approach:N", sort=approaches, title=None, axis=alt.Axis(ticks=False, domain=False, labelFontSize=14, labelPadding=10, labelLimit=200))
+    offset = alt.YOffset("Measure:N", sort=["Promised", "Delivered"])
+    low, high = min(0.0, float(frame["Return (%)"].min())), max(0.0, float(frame["Return (%)"].max()))
+    x = alt.X("Return (%):Q", axis=None, scale=alt.Scale(domain=[low * 1.2, high * 1.2], nice=False))
+    chart = alt.layer(
+        alt.Chart(frame).mark_bar().encode(
+            x=x, y=y, yOffset=offset, tooltip=["Approach", "Measure", alt.Tooltip("Return (%):Q", format=".1f")],
+            color=alt.Color("Measure:N", title=None, scale=alt.Scale(domain=["Promised", "Delivered"], range=["#C9D3DC", SPLIT_DRIVER_COLORS[1]]), legend=alt.Legend(orient="top"))),
+        alt.Chart(frame).mark_text(align="left", dx=8, fontSize=14).encode(x=x, y=y, yOffset=offset, text="Label:N"),
+    ).properties(height=80 * len(approaches) + 30).configure_view(strokeWidth=0)
     st.altair_chart(chart, width="stretch")

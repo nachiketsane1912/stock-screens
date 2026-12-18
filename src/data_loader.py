@@ -2661,6 +2661,172 @@ def portfolio_band_summary(frame: pd.DataFrame, order: list[str]) -> pd.DataFram
     return grouped[["Holdings", "Value share (%)"]].rename_axis("Band").reset_index()
 
 
+CALMER_MIN_TRADE = 0.0025  # trades smaller than this share of the portfolio are left out
+
+
+def _calmer_solve(
+    sigma: np.ndarray, start: np.ndarray, move: float, selling: bool, max_weight: float,
+    groups: np.ndarray, max_group: float, tradable: np.ndarray,
+) -> np.ndarray | None:
+    """One pass of calmer_portfolio(): the change in each weight that minimizes variance, trading only `tradable`
+    holdings. None if the amount can't be placed inside the caps or the solver fails."""
+    index = np.flatnonzero(tradable)
+    m, total = len(index), 1.0 if selling else 1.0 + move
+    room = np.maximum(max_weight * total - start, 0.0)[index]
+    if m == 0 or room.sum() < move or (selling and start[index].sum() < move):
+        return None
+
+    buys = np.zeros((len(start), m))
+    buys[index, np.arange(m)] = 1.0
+    change = np.hstack([buys, -buys]) if selling else buys  # variables: amounts bought, then amounts sold
+    codes, names = pd.factorize(groups)
+    member = np.zeros((len(names), len(start)))
+    member[codes, np.arange(len(start))] = 1.0
+    # A group already above the cap may stay there, but not grow.
+    group_limit = np.maximum(member @ start, max_group) * total
+
+    def after(z):
+        return (start + change @ z) / total
+
+    bounds = [(0.0, r) for r in room] + ([(0.0, s) for s in start[index]] if selling else [])
+    constraints = [
+        {"type": "eq", "fun": lambda z: z[:m].sum() - move},
+        {"type": "ineq", "fun": lambda z: group_limit - member @ (start + change @ z)},
+    ]
+    first = room / room.sum() * move
+    if selling:
+        constraints.append({"type": "eq", "fun": lambda z: z[m:].sum() - move})
+        first = np.concatenate([first, start[index] / start[index].sum() * move])
+    result = minimize(
+        lambda z: after(z) @ sigma @ after(z) * 100, first,
+        jac=lambda z: 2 * change.T @ (sigma @ after(z)) * 100 / total,
+        method="SLSQP", bounds=bounds, constraints=constraints, options={"maxiter": 400, "ftol": 1e-9},
+    )
+    return change @ result.x if result.success else None
+
+
+def calmer_portfolio(
+    returns: pd.DataFrame, holdings: pd.DataFrame, move: float, selling: bool = True, max_weight: float = 0.05,
+    max_industry: float = 0.25, min_trade: float = CALMER_MIN_TRADE,
+) -> dict | None:
+    """The changes that would have cut the portfolio's swings most for a fixed amount moved.
+
+    `move` is a share of the value measured (0.10 = 10%). selling=True sells that much and buys the same amount of other
+    holdings; selling=False adds it as new money and sells nothing. Only covariances are used, never past returns. No
+    holding is bought above `max_weight`, nor any Industry above `max_industry`; one already above can stay but not grow.
+    Trades under `min_trade` are dropped and the rest solved again, so the list stays short.
+
+    Returns None if it can't be solved, else `now` and `after` (yearly swing in %, unshrunk, so `now` equals
+    portfolio_swings()'s), `weights` (after, by symbol) and `trades` (frame: Symbol, Change, Amount, Shares,
+    Weight now (%), Weight after (%), Gain booked; sales first, largest first).
+    """
+    held = holdings[holdings["Symbol"].isin(returns.columns) & (holdings["Current Value"] > 0)].drop_duplicates("Symbol")
+    if len(held) < 2 or move <= 0:
+        return None
+    moves = returns[held["Symbol"].tolist()]
+    _, sigma = annualized_mean_covariance(moves, shrinkage=optimal_shrinkage_intensity(moves))
+    sigma = np.nan_to_num(sigma)
+    raw = np.nan_to_num(annualized_mean_covariance(moves)[1])
+    value = held["Current Value"].sum()
+    start = held["Current Value"].to_numpy(dtype=float) / value
+    groups = held["Industry"].to_numpy()
+
+    def solve(tradable):
+        return _calmer_solve(sigma, start, move, selling, max_weight, groups, max_industry, tradable)
+
+    change = solve(np.ones(len(start), dtype=bool))
+    if change is None:
+        return None
+    for _ in range(6):
+        size = np.abs(change)
+        if not ((size > 1e-6) & (size < min_trade)).any():
+            break
+        shorter = solve(size >= min_trade)
+        if shorter is None:
+            break
+        change = shorter
+    change = np.where(np.abs(change) < 1e-6, 0.0, change)
+    weights = (start + change) / (1.0 if selling else 1.0 + move)
+
+    trades = pd.DataFrame({
+        "Symbol": held["Symbol"].to_numpy(),
+        "Change": np.where(change > 0, "Buy", np.where(weights < 1e-4, "Sell all", "Sell")),
+        "Amount": np.abs(change) * value,
+        "Shares": np.abs(change) * value / held["CMP"].to_numpy(dtype=float),
+        "Weight now (%)": start * 100,
+        "Weight after (%)": weights * 100,
+        # The sold part's share of that holding's gain. NaN for purchases.
+        "Gain booked": np.where(change < 0, -change / start * held["Gain/Loss"].to_numpy(dtype=float), np.nan),
+    })[change != 0]
+    trades = trades.assign(buy=trades["Change"] == "Buy").sort_values(["buy", "Amount"], ascending=[True, False])
+    return {
+        "now": float(np.sqrt(start @ raw @ start)) * 100,
+        "after": float(np.sqrt(weights @ raw @ weights)) * 100,
+        "weights": pd.Series(weights, index=held["Symbol"].to_numpy()),
+        "trades": trades.drop(columns="buy").reset_index(drop=True),
+        "value": float(value),
+    }
+
+
+def calmer_backtest(
+    price_history: pd.DataFrame, holdings: pd.DataFrame, move: float = 0.10, tests: int = 8, years: int = 3,
+    max_weight: float = 0.05, max_industry: float = 0.25, min_holdings: int = 10,
+) -> pd.DataFrame:
+    """Would it have worked? Once a year back from the last price: choose weights from the `years` years before that date
+    only, then measure the 12 months after it. One row per test, oldest first:
+
+      Start
+      Swing left alone (%), Swing after moving (%)    - calmer_portfolio(move) against today's weights
+      Return left alone (%), Return after moving (%)
+      Promised, high returns (%), Delivered, high returns (%)  - middle of the efficient frontier under the same caps
+      Promised, equal amounts (%), Delivered, equal amounts (%)
+
+    Promised = the yearly mean return in the window used to choose; delivered = the actual return in the year after.
+    Always today's holdings, so every return is flattered by hindsight. Tests with too few holdings are left out.
+    """
+    prices = price_history.assign(Date=pd.to_datetime(price_history["Date"], errors="coerce"))
+    prices = prices.dropna(subset=["Date"]).sort_values("Date")
+    rows = []
+    for back in range(tests, 0, -1):
+        start = prices["Date"].max() - pd.DateOffset(years=back)
+        known = prices[prices["Date"] <= start]
+        if known.empty or (start - prices["Date"].min()).days < years * 365 - 7:
+            continue
+        returns, _ = portfolio_price_returns({"Portfolio price history": known}, holdings["Symbol"].tolist(), years)
+        if returns.shape[1] < min_holdings:
+            continue
+        symbols = returns.columns.tolist()
+        later = prices[(prices["Date"] >= known["Date"].max()) & (prices["Date"] <= start + pd.DateOffset(years=1))]
+        later = later.set_index("Date")[symbols].apply(pd.to_numeric, errors="coerce")
+        actual = later.mask(later <= 0).pct_change(fill_method=None).iloc[1:].fillna(0.0)
+
+        def outcome(weights):
+            weekly = actual @ weights.reindex(symbols).fillna(0.0)
+            return float(weekly.std() * 52 ** 0.5 * 100), float(((1 + weekly).prod() - 1) * 100)
+
+        current = portfolio_current_weights(returns, holdings)
+        plan = calmer_portfolio(returns, holdings, move, True, max_weight, max_industry)
+        if plan is None:
+            continue
+        industry = holdings.drop_duplicates("Symbol").set_index("Symbol")["Industry"].reindex(symbols)
+        frontier = efficient_frontier_from_returns(
+            returns, num_points=8, max_weight=max_weight, sector_by_symbol=industry, max_sector_weight=max_industry,
+            shrinkage=optimal_shrinkage_intensity(returns),
+        ).sort_values("Return (%)")
+        equal = pd.Series(1 / len(symbols), index=symbols)
+        expected = returns.mean() * 52 * 100
+        row = {"Start": start}
+        row["Swing left alone (%)"], row["Return left alone (%)"] = outcome(current)
+        row["Swing after moving (%)"], row["Return after moving (%)"] = outcome(plan["weights"])
+        row["Promised, equal amounts (%)"], row["Delivered, equal amounts (%)"] = float(expected @ equal), outcome(equal)[1]
+        row["Promised, high returns (%)"] = row["Delivered, high returns (%)"] = float("nan")
+        if not frontier.empty:
+            middle = frontier.iloc[len(frontier) // 2][symbols].astype(float)
+            row["Promised, high returns (%)"], row["Delivered, high returns (%)"] = float(expected @ middle), outcome(middle)[1]
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
 def portfolio_frontier_point(
     returns: pd.DataFrame, holdings: pd.DataFrame, periods_per_year: int = 52, shrinkage: float = 0.0
 ) -> dict:

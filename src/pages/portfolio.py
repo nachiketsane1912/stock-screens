@@ -4,10 +4,13 @@ import streamlit as st
 from charts import (
     MARKET_SHARE_COLORS,
     ROCE_BAND_COLORS,
+    render_backtest_swings,
     render_band_chart,
+    render_calmer_curve,
     render_comparison_trend,
     render_frontier_chart,
     render_gain_split_chart,
+    render_promised_delivered,
     render_sector_comparison,
     render_swing_curve,
 )
@@ -19,6 +22,8 @@ from data_loader import (
     add_macro_sector,
     annual_period_labels,
     annualized_mean_covariance,
+    calmer_backtest,
+    calmer_portfolio,
     efficient_frontier_from_returns,
     equal_holdings,
     load_raw,
@@ -120,6 +125,24 @@ def load_price_history(sheet: pd.DataFrame | None, symbols: tuple[str, ...]):
 @st.cache_data(ttl=600, show_spinner=False)
 def load_market_weekly(sheet: pd.DataFrame | None):
     return market_weekly(sheet)
+
+
+CALMER_MOVES = [2, 5, 10, 15, 20, 30]  # % of the portfolio
+CALMER_TEST_MOVE = 10  # the amount the track record tests
+
+
+@st.cache_data(show_spinner="Working out the changes…")
+def calmer_plans(returns: pd.DataFrame, holdings: pd.DataFrame) -> dict:
+    """calmer_portfolio() for every amount, swapping and adding: {(selling, move %): plan or None}."""
+    return {
+        (selling, move): calmer_portfolio(returns, holdings, move / 100, selling)
+        for selling in (True, False) for move in CALMER_MOVES
+    }
+
+
+@st.cache_data(show_spinner="Testing it on past years…")
+def calmer_tests(price_history: pd.DataFrame, holdings: pd.DataFrame) -> pd.DataFrame:
+    return calmer_backtest(price_history, holdings, CALMER_TEST_MOVE / 100)
 
 
 try:
@@ -510,155 +533,270 @@ with diversification_tab:
         st.caption('"No figure" means too few listed companies in that industry, or too little sales history, to compare.')
 
 with optimization_tab:
-    st.subheader("Efficient Frontier")
     price_history, sheet_symbols = load_price_history(
         sheets.get("Portfolio price history"), tuple(holdings["Symbol"].astype(str))
     )
     if price_history is None or price_history.empty:
+        st.subheader("Calmer portfolio")
         st.info(
             "No prices for your holdings. Run `fetch_india.bat` in the `Market data` folder, or add a "
             "`Portfolio price history` sheet to `Raw data.xlsx` (Date + one column of weekly closing prices per symbol)."
         )
     else:
-        lookback_years = st.slider("Lookback (years)", 1, 10, 5, key="frontier_lookback_years")
-        returns, excluded = portfolio_price_returns(
-            {"Portfolio price history": price_history}, holdings["Symbol"].tolist(), lookback_years
+        headline = st.container()
+        how_col, amount_col, span_col = st.columns([1.2, 1.6, 0.8])
+        how = how_col.segmented_control(
+            "How", ["Swap between holdings", "Add new money"], default="Swap between holdings", required=True, key="calmer_how"
         )
-
-        st.caption(
-            f"{len(returns.columns)} of {len(holdings)} holdings have enough weekly price history over the last "
-            f"{lookback_years} year(s) to be included below."
+        move = amount_col.segmented_control(
+            "How much, as a share of your portfolio", CALMER_MOVES, default=10, required=True,
+            format_func=lambda v: f"{v}%", key="calmer_move",
         )
-        if sheet_symbols:
-            st.caption(
-                "Prices from the `Portfolio price history` sheet, because the Market data store has none: "
-                f"{', '.join(sheet_symbols)}."
-            )
-        if excluded:
-            st.caption(f"Excluded for missing/insufficient price history: {', '.join(excluded)}.")
-
-        if returns.shape[1] < 2:
-            st.caption("Not enough holdings with usable price history to plot a frontier.")
+        span = span_col.segmented_control(
+            "Price history", [3, 5], default=SWING_YEARS, required=True, format_func=lambda v: f"{v} years", key="calmer_span"
+        )
+        selling = how == "Swap between holdings"
+        calmer_returns, calmer_excluded = portfolio_price_returns(
+            {"Portfolio price history": price_history}, holdings["Symbol"].tolist(), span
+        )
+        plans = {} if calmer_returns.empty else calmer_plans(calmer_returns, holdings)
+        plan = plans.get((selling, move))
+        if plan is None:
+            headline.subheader("Calmer portfolio")
+            st.info("This amount can't be placed within the limits (5% a holding, 25% an industry). Try a smaller one.")
         else:
-            # Constraints shared by the frontier curve and every Suggested-weights method below —
-            # prevents the concentrated single-name bets plain long-only mean-variance optimization
-            # otherwise produces (confirmed live: 17%+ in one holding at the unconstrained default).
-            c1, c2, c3 = st.columns(3)
-            max_weight_pct = c1.slider("Max weight per holding (%)", 1, 100, 5, key="frontier_max_weight")
-            max_sector_weight_pct = c2.slider("Max weight per Industry (%)", 5, 100, 25, key="frontier_max_sector_weight")
-            recommended_shrinkage = optimal_shrinkage_intensity(returns) * 100
-            shrinkage_pct = c3.slider(
-                "Covariance shrinkage (%)", 0, 100, round(recommended_shrinkage), key="frontier_shrinkage"
+            action = f"Moving {move}% of your portfolio" if selling else f"Adding {move}% in new money"
+            verb = "cut" if plan["after"] <= plan["now"] else "raised"
+            headline.subheader(f"{action} would have {verb} your swings from {plan['now']:.1f}% to {plan['after']:.1f}%")
+            headline.caption(
+                "The changes that would have calmed the portfolio most for the amount you choose, using only how prices "
+                "moved. No return forecasts."
             )
+            names = {True: "Swap", False: "New money"}
+            curve = pd.DataFrame(
+                [{"How": names[s], "Move (%)": 0, "Swing (%)": plan["now"]} for s in names]
+                + [{"How": names[s], "Move (%)": m, "Swing (%)": p["after"]} for (s, m), p in plans.items() if p is not None]
+            )
+            trades = plan["trades"]
+            sales = trades[trades["Change"] != "Buy"]
+            chart_col, fact_col = st.columns([2.6, 1], gap="large")
+            with chart_col:
+                render_calmer_curve(curve, names[selling], move)
+            with fact_col:
+                st.metric("Sold and bought again" if selling else "New money", inr_short(plan["value"] * move / 100))
+                st.metric("Trades", f"{len(trades)}", help=f"{len(sales)} sales and {len(trades) - len(sales)} purchases.")
+                st.metric("Gain booked by selling", inr(sales["Gain booked"].sum()),
+                          help="Taxable or not depending on how long you held them. Tax isn't worked out here.")
+            st.dataframe(
+                trades.style.format({
+                    "Amount": inr, "Shares": "{:,.0f}", "Weight now (%)": "{:.1f}%", "Weight after (%)": "{:.1f}%",
+                    "Gain booked": inr,
+                }, na_rep="—").map(
+                    lambda v: "font-weight: 600; color: " + ("#1E3A5F" if v == "Buy" else "#B23A0A"), subset=["Change"]
+                ),
+                width="stretch", height="content", row_height=40, hide_index=True, placeholder="—",
+                column_config={
+                    "Shares": st.column_config.NumberColumn("Shares, about"),
+                    "Weight now (%)": st.column_config.NumberColumn("Weight now"),
+                    "Weight after (%)": st.column_config.NumberColumn("Weight after"),
+                },
+            )
+            left_out = holdings[holdings["Symbol"].isin(calmer_excluded)].nlargest(3, "Current Value")["Symbol"].tolist()
             st.caption(
-                f"Recommended shrinkage (auto, Ledoit-Wolf-style): {recommended_shrinkage:.0f}%. Shrinkage stabilizes "
-                "the covariance estimate — important at shorter lookbacks, where there are fewer weekly observations "
-                "than holdings."
-            )
-            max_weight, max_sector_weight, shrinkage = max_weight_pct / 100, max_sector_weight_pct / 100, shrinkage_pct / 100
-
-            sector_by_symbol = (
-                holdings.drop_duplicates(subset="Symbol", keep="first")
-                .set_index("Symbol")["Industry"]
-                .reindex(returns.columns)
+                "A calculation from past prices, not a recommendation. It ignores your view of each company, taxes and "
+                "charges. No holding is bought above 5%, or industry above 25%. Trades under 0.25% of the portfolio are left "
+                f"out. Amounts and weights are of the {calmer_returns.shape[1]} holdings with enough price history, "
+                f"{plan['value'] / total_value * 100:.0f}% of your value"
+                + (f"; the largest left out: {', '.join(left_out)}." if left_out else ".")
             )
 
-            frontier = efficient_frontier_from_returns(
-                returns, max_weight=max_weight, sector_by_symbol=sector_by_symbol, max_sector_weight=max_sector_weight,
-                shrinkage=shrinkage,
-            )
-            point = portfolio_frontier_point(returns, holdings, shrinkage=shrinkage)
-
+        section("Would this have worked before?")
+        # Behind a button: the test takes several seconds, and the page runs every tab on each load. A plain key (not the
+        # button's) remembers the click for the rest of the session.
+        if not st.session_state.get("calmer_tests_shown"):
             st.caption(
-                f"{point['weight_covered_pct']:.0f}% of portfolio value is covered by the included holdings above."
+                f"Tests a {CALMER_TEST_MOVE}% swap once a year over up to 8 past years, choosing from earlier prices only."
             )
-
-            if frontier.empty:
+            if st.button("Run the test", key="calmer_tests_run"):
+                st.session_state["calmer_tests_shown"] = True
+                st.rerun()
+            tests = None
+        else:
+            tests = calmer_tests(price_history, holdings)
+        if tests is None:
+            pass
+        elif tests.empty:
+            st.caption("Not enough price history to test.")
+        else:
+            st.caption(
+                f"Each test uses only the {SWING_YEARS} years of prices before that date, then checks the year that followed. All "
+                "of them use the stocks you hold today, which flatters every return."
+            )
+            calmer = int((tests["Swing after moving (%)"] < tests["Swing left alone (%)"]).sum())
+            swing_col, return_col = st.columns([1.2, 1], gap="large")
+            with swing_col:
+                st.markdown(f"**Swings fell in {calmer} of {len(tests)} years after moving {CALMER_TEST_MOVE}%**")
+                render_backtest_swings(tests)
+                mean = tests.mean(numeric_only=True)
                 st.caption(
-                    "Could not build a frontier under these constraints — try loosening the weight/Industry caps."
+                    f"Year beginning {tests['Start'].iloc[-1]:%B}. On average, swings went from {mean['Swing left alone (%)']:.1f}% "
+                    f"to {mean['Swing after moving (%)']:.1f}%, and yearly returns from {mean['Return left alone (%)']:.0f}% to "
+                    f"{mean['Return after moving (%)']:.0f}%."
                 )
+            with return_col:
+                st.markdown("**Why return forecasts aren't used**")
+                render_promised_delivered(pd.DataFrame([
+                    {"Approach": label, "Measure": measure, "Return (%)": mean[f"{measure}, {key} (%)"]}
+                    for label, key in (("Aiming for high returns", "high returns"), ("Equal amounts", "equal amounts"))
+                    for measure in ("Promised", "Delivered")
+                ]).dropna())
+                st.caption(
+                    "Average yearly return. Promised is what the past prices pointed to; delivered is what followed. Aiming for "
+                    "high returns means the middle of the efficient frontier."
+                )
+
+        st.divider()
+        if st.toggle("Show the full optimizer (efficient frontier, minimum variance, risk parity)", key="show_full_optimizer"):
+            st.subheader("Efficient Frontier")
+            lookback_years = st.slider("Lookback (years)", 1, 10, 5, key="frontier_lookback_years")
+            returns, excluded = portfolio_price_returns(
+                {"Portfolio price history": price_history}, holdings["Symbol"].tolist(), lookback_years
+            )
+
+            st.caption(
+                f"{len(returns.columns)} of {len(holdings)} holdings have enough weekly price history over the last "
+                f"{lookback_years} year(s) to be included below."
+            )
+            if sheet_symbols:
+                st.caption(
+                    "Prices from the `Portfolio price history` sheet, because the Market data store has none: "
+                    f"{', '.join(sheet_symbols)}."
+                )
+            if excluded:
+                st.caption(f"Excluded for missing/insufficient price history: {', '.join(excluded)}.")
+
+            if returns.shape[1] < 2:
+                st.caption("Not enough holdings with usable price history to plot a frontier.")
             else:
-                holdings_points = pd.DataFrame({
-                    "Symbol": returns.columns,
-                    "Return (%)": returns.mean().to_numpy() * 52 * 100,
-                    "Volatility (%)": returns.std().to_numpy() * (52 ** 0.5) * 100,
-                })
-                render_frontier_chart(frontier, holdings_points, point)
+                # Constraints shared by the frontier curve and every Suggested-weights method below —
+                # prevents the concentrated single-name bets plain long-only mean-variance optimization
+                # otherwise produces (confirmed live: 17%+ in one holding at the unconstrained default).
+                c1, c2, c3 = st.columns(3)
+                max_weight_pct = c1.slider("Max weight per holding (%)", 1, 100, 5, key="frontier_max_weight")
+                max_sector_weight_pct = c2.slider("Max weight per Industry (%)", 5, 100, 25, key="frontier_max_sector_weight")
+                recommended_shrinkage = optimal_shrinkage_intensity(returns) * 100
+                shrinkage_pct = c3.slider(
+                    "Covariance shrinkage (%)", 0, 100, round(recommended_shrinkage), key="frontier_shrinkage"
+                )
                 st.caption(
-                    "Built from weekly price history, annualized assuming 52 periods/year. A historical estimate of "
-                    "past return/risk, not a forecast — long-only weights (no short-selling)."
+                    f"Recommended shrinkage (auto, Ledoit-Wolf-style): {recommended_shrinkage:.0f}%. Shrinkage stabilizes "
+                    "the covariance estimate — important at shorter lookbacks, where there are fewer weekly observations "
+                    "than holdings."
+                )
+                max_weight, max_sector_weight, shrinkage = max_weight_pct / 100, max_sector_weight_pct / 100, shrinkage_pct / 100
+
+                sector_by_symbol = (
+                    holdings.drop_duplicates(subset="Symbol", keep="first")
+                    .set_index("Symbol")["Industry"]
+                    .reindex(returns.columns)
                 )
 
-                st.markdown("**Suggested weights**")
-                asset_columns = list(returns.columns)
-                method = st.radio(
-                    "Optimization method",
-                    ["Mean-Variance Frontier", "Minimum Variance", "Risk Parity"],
-                    horizontal=True,
-                    key="frontier_method",
+                frontier = efficient_frontier_from_returns(
+                    returns, max_weight=max_weight, sector_by_symbol=sector_by_symbol, max_sector_weight=max_sector_weight,
+                    shrinkage=shrinkage,
+                )
+                point = portfolio_frontier_point(returns, holdings, shrinkage=shrinkage)
+
+                st.caption(
+                    f"{point['weight_covered_pct']:.0f}% of portfolio value is covered by the included holdings above."
                 )
 
-                chosen_weights = None
-                if method == "Mean-Variance Frontier":
-                    min_return, max_return = float(frontier["Return (%)"].min()), float(frontier["Return (%)"].max())
-                    if min_return >= max_return:
-                        nearest = frontier.iloc[0]
-                        st.caption("Only one return level is achievable at this lookback — showing its weights below.")
-                    else:
-                        default_target = (
-                            point["return_pct"] if pd.notna(point["return_pct"]) else (min_return + max_return) / 2
-                        )
-                        default_target = min(max(default_target, min_return), max_return)
-                        target_return = st.slider(
-                            "Target annual return (%) — pick a point on the frontier to see its weights",
-                            min_return, max_return, default_target, key="frontier_target_return",
-                        )
-                        nearest = frontier.iloc[(frontier["Return (%)"] - target_return).abs().to_numpy().argmin()]
-                    chosen_weights = nearest
-                    achieved_return, achieved_vol = nearest["Return (%)"], nearest["Volatility (%)"]
+                if frontier.empty:
+                    st.caption(
+                        "Could not build a frontier under these constraints — try loosening the weight/Industry caps."
+                    )
                 else:
-                    preset_fn = minimum_variance_weights if method == "Minimum Variance" else risk_parity_weights
-                    chosen_weights = preset_fn(
-                        returns, max_weight=max_weight, sector_by_symbol=sector_by_symbol,
-                        max_sector_weight=max_sector_weight, shrinkage=shrinkage,
-                    )
-                    if chosen_weights.isna().any():
-                        st.caption(
-                            "Could not find a feasible portfolio under these constraints — try loosening the "
-                            "weight/Industry caps."
-                        )
-                        chosen_weights = None
-                    else:
-                        mu, sigma = annualized_mean_covariance(returns, shrinkage=shrinkage)
-                        w = chosen_weights.to_numpy()
-                        achieved_return, achieved_vol = float(w @ mu) * 100, float((w @ sigma @ w) ** 0.5) * 100
-
-                if chosen_weights is not None:
-                    current_weights = portfolio_current_weights(returns, holdings)
-                    weights_table = pd.DataFrame({
-                        "Symbol": asset_columns,
-                        "Suggested Weight (%)": [chosen_weights[s] * 100 for s in asset_columns],
-                        "Current Weight (%)": [current_weights[s] * 100 for s in asset_columns],
+                    holdings_points = pd.DataFrame({
+                        "Symbol": returns.columns,
+                        "Return (%)": returns.mean().to_numpy() * 52 * 100,
+                        "Volatility (%)": returns.std().to_numpy() * (52 ** 0.5) * 100,
                     })
-                    weights_table["Difference (pp)"] = (
-                        weights_table["Suggested Weight (%)"] - weights_table["Current Weight (%)"]
+                    render_frontier_chart(frontier, holdings_points, point)
+                    st.caption(
+                        "Built from weekly price history, annualized assuming 52 periods/year. A historical estimate of "
+                        "past return/risk, not a forecast — long-only weights (no short-selling)."
                     )
-                    weights_table = weights_table.sort_values("Suggested Weight (%)", ascending=False)
 
-                    st.caption(
-                        f"At {achieved_return:.2f}% return / {achieved_vol:.2f}% volatility — the {method} mix "
-                        "under the caps above, next to what you actually hold."
+                    st.markdown("**Suggested weights**")
+                    asset_columns = list(returns.columns)
+                    method = st.radio(
+                        "Optimization method",
+                        ["Mean-Variance Frontier", "Minimum Variance", "Risk Parity"],
+                        horizontal=True,
+                        key="frontier_method",
                     )
-                    weights_styler = weights_table.style.format(
-                        {"Suggested Weight (%)": "{:.2f}", "Current Weight (%)": "{:.2f}", "Difference (pp)": "{:+.2f}"}
-                    )
-                    st.dataframe(
-                        style_diverging(weights_styler, ["Difference (pp)"]),
-                        use_container_width=True,
-                        hide_index=True,
-                    )
-                    st.caption(
-                        "Positive Difference = the chosen method suggests holding more of this than you currently "
-                        "do, negative = less — based on the same historical price window as the chart above, not a "
-                        "recommendation to trade."
-                    )
+
+                    chosen_weights = None
+                    if method == "Mean-Variance Frontier":
+                        min_return, max_return = float(frontier["Return (%)"].min()), float(frontier["Return (%)"].max())
+                        if min_return >= max_return:
+                            nearest = frontier.iloc[0]
+                            st.caption("Only one return level is achievable at this lookback — showing its weights below.")
+                        else:
+                            default_target = (
+                                point["return_pct"] if pd.notna(point["return_pct"]) else (min_return + max_return) / 2
+                            )
+                            default_target = min(max(default_target, min_return), max_return)
+                            target_return = st.slider(
+                                "Target annual return (%) — pick a point on the frontier to see its weights",
+                                min_return, max_return, default_target, key="frontier_target_return",
+                            )
+                            nearest = frontier.iloc[(frontier["Return (%)"] - target_return).abs().to_numpy().argmin()]
+                        chosen_weights = nearest
+                        achieved_return, achieved_vol = nearest["Return (%)"], nearest["Volatility (%)"]
+                    else:
+                        preset_fn = minimum_variance_weights if method == "Minimum Variance" else risk_parity_weights
+                        chosen_weights = preset_fn(
+                            returns, max_weight=max_weight, sector_by_symbol=sector_by_symbol,
+                            max_sector_weight=max_sector_weight, shrinkage=shrinkage,
+                        )
+                        if chosen_weights.isna().any():
+                            st.caption(
+                                "Could not find a feasible portfolio under these constraints — try loosening the "
+                                "weight/Industry caps."
+                            )
+                            chosen_weights = None
+                        else:
+                            mu, sigma = annualized_mean_covariance(returns, shrinkage=shrinkage)
+                            w = chosen_weights.to_numpy()
+                            achieved_return, achieved_vol = float(w @ mu) * 100, float((w @ sigma @ w) ** 0.5) * 100
+
+                    if chosen_weights is not None:
+                        current_weights = portfolio_current_weights(returns, holdings)
+                        weights_table = pd.DataFrame({
+                            "Symbol": asset_columns,
+                            "Suggested Weight (%)": [chosen_weights[s] * 100 for s in asset_columns],
+                            "Current Weight (%)": [current_weights[s] * 100 for s in asset_columns],
+                        })
+                        weights_table["Difference (pp)"] = (
+                            weights_table["Suggested Weight (%)"] - weights_table["Current Weight (%)"]
+                        )
+                        weights_table = weights_table.sort_values("Suggested Weight (%)", ascending=False)
+
+                        st.caption(
+                            f"At {achieved_return:.2f}% return / {achieved_vol:.2f}% volatility — the {method} mix "
+                            "under the caps above, next to what you actually hold."
+                        )
+                        weights_styler = weights_table.style.format(
+                            {"Suggested Weight (%)": "{:.2f}", "Current Weight (%)": "{:.2f}", "Difference (pp)": "{:+.2f}"}
+                        )
+                        st.dataframe(
+                            style_diverging(weights_styler, ["Difference (pp)"]),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+                        st.caption(
+                            "Positive Difference = the chosen method suggests holding more of this than you currently "
+                            "do, negative = less — based on the same historical price window as the chart above, not a "
+                            "recommendation to trade."
+                        )

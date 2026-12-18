@@ -3,6 +3,8 @@ import pandas as pd
 import pytest
 
 from data_loader import (
+    calmer_backtest,
+    calmer_portfolio,
     BOTTOM_UP_BS_ROWS,
     BOTTOM_UP_IS_ROWS,
     CCP_EXTRA_CACHE_ROWS,
@@ -4735,3 +4737,97 @@ def test_market_share_bands_and_summary():
     assert summary["Holdings"].tolist() == [1, 2, 1, 1]
     assert summary["Value share (%)"].tolist() == pytest.approx([40, 20, 15, 25])
     assert portfolio_band_summary(frame[frame["Band"] == "Losing"], MARKET_SHARE_BANDS)["Band"].tolist() == ["Losing"]
+
+
+# --- calmer portfolio ----------------------------------------------------------------
+
+def _calmer_inputs(weeks=200, seed=1):
+    """AAA swings a lot; BBB, CCC, DDD are calm and unrelated. AAA is 70% of the portfolio."""
+    rng = np.random.default_rng(seed)
+    returns = pd.DataFrame(
+        rng.normal(0.0, [0.06, 0.02, 0.02, 0.02], size=(weeks, 4)), columns=["AAA", "BBB", "CCC", "DDD"],
+        index=pd.date_range("2020-01-02", periods=weeks, freq="7D"),
+    )
+    holdings = pd.DataFrame({
+        "Symbol": ["AAA", "BBB", "CCC", "DDD", "NOPRICE"],
+        "Industry": ["X", "Y", "Y", "Z", "Z"],
+        "Current Value": [700.0, 100.0, 100.0, 100.0, 500.0],
+        "Gain/Loss": [350.0, 0.0, -50.0, 10.0, 0.0],
+        "CMP": [10.0, 20.0, 25.0, 50.0, 1.0],
+    })
+    return returns, holdings
+
+
+def test_calmer_portfolio_swap_moves_exactly_the_amount():
+    returns, holdings = _calmer_inputs()
+    plan = calmer_portfolio(returns, holdings, 0.2, selling=True, max_weight=0.5, max_industry=1.0)
+    trades = plan["trades"]
+    assert plan["value"] == 1000.0  # NOPRICE isn't measured
+    assert plan["after"] < plan["now"]
+    assert plan["weights"].sum() == pytest.approx(1.0)
+    assert trades.loc[trades["Change"] == "Buy", "Amount"].sum() == pytest.approx(200.0)
+    assert trades.iloc[0]["Symbol"] == "AAA" and trades.iloc[0]["Change"] == "Sell"
+    assert trades.iloc[0]["Amount"] == pytest.approx(200.0)
+    assert trades.iloc[0]["Shares"] == pytest.approx(20.0)
+    assert trades.iloc[0]["Gain booked"] == pytest.approx(100.0)  # 200 of 700 sold, so 2/7 of the 350 gain
+    assert trades.loc[trades["Change"] == "Buy", "Gain booked"].isna().all()
+
+
+def test_calmer_portfolio_now_matches_portfolio_swings():
+    returns, holdings = _calmer_inputs()
+    plan = calmer_portfolio(returns, holdings, 0.1, max_weight=0.5, max_industry=1.0)
+    assert plan["now"] == pytest.approx(portfolio_swings(returns, holdings)["swing"])
+
+
+def test_calmer_portfolio_new_money_sells_nothing():
+    returns, holdings = _calmer_inputs()
+    plan = calmer_portfolio(returns, holdings, 0.2, selling=False, max_weight=0.5, max_industry=1.0)
+    assert (plan["trades"]["Change"] == "Buy").all()
+    assert plan["trades"]["Amount"].sum() == pytest.approx(200.0)
+    assert plan["weights"].sum() == pytest.approx(1.0)
+    assert plan["weights"]["AAA"] == pytest.approx(700 / 1200)
+
+
+def test_calmer_portfolio_respects_the_caps():
+    returns, holdings = _calmer_inputs()
+    plan = calmer_portfolio(returns, holdings, 0.2, max_weight=0.25, max_industry=0.3)
+    weights = plan["weights"]
+    assert weights[["BBB", "CCC", "DDD"]].max() <= 0.25 + 1e-6
+    assert weights["BBB"] + weights["CCC"] <= 0.3 + 1e-6
+    # 20% can't fit when nothing may be bought above 12%: only 3 x 2% of room.
+    assert calmer_portfolio(returns, holdings, 0.2, max_weight=0.12, max_industry=1.0) is None
+
+
+def test_calmer_portfolio_leaves_out_tiny_trades():
+    returns, holdings = _calmer_inputs()
+    plan = calmer_portfolio(returns, holdings, 0.2, max_weight=0.5, max_industry=1.0, min_trade=0.05)
+    assert (plan["trades"]["Amount"] >= 0.05 * 1000 - 0.01).all()
+
+
+def test_calmer_portfolio_needs_two_holdings_and_a_move():
+    returns, holdings = _calmer_inputs()
+    assert calmer_portfolio(returns, holdings.head(1), 0.1) is None
+    assert calmer_portfolio(returns, holdings, 0.0) is None
+
+
+def test_calmer_backtest_chooses_from_the_past_only():
+    returns, holdings = _calmer_inputs(weeks=320)
+    prices = ((1 + returns).cumprod() * 100).rename_axis("Date").reset_index()
+    kwargs = dict(move=0.1, tests=8, years=3, max_weight=0.5, max_industry=1.0, min_holdings=2)
+    result = calmer_backtest(prices, holdings, **kwargs)
+    assert len(result) == 3  # just over 6 years of prices: 3 to learn from, then 3 full years to check
+    assert result["Start"].is_monotonic_increasing
+    assert (result["Swing after moving (%)"] < result["Swing left alone (%)"]).all()
+
+    # Changing prices after a test's own year can't change that test.
+    cutoff = result["Start"].iloc[0] + pd.DateOffset(years=1, days=1)
+    changed = prices.copy()
+    changed.loc[changed["Date"] > cutoff, ["AAA", "BBB"]] *= 3.0
+    again = calmer_backtest(changed, holdings, **kwargs)
+    pd.testing.assert_series_equal(again.iloc[0], result.iloc[0])
+
+
+def test_calmer_backtest_without_enough_history_is_empty():
+    returns, holdings = _calmer_inputs(weeks=60)
+    prices = ((1 + returns).cumprod() * 100).rename_axis("Date").reset_index()
+    assert calmer_backtest(prices, holdings, min_holdings=2).empty
