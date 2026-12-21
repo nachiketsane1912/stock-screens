@@ -572,6 +572,14 @@ with optimization_tab:
                 "The changes that would have calmed the portfolio most for the amount you choose, using only how prices "
                 "moved. No return forecasts."
             )
+            # Compared as shown, so the sentence never says "lower" between two equal figures.
+            past_now, past_after = round(plan["past_now"], 1), round(plan["past_after"], 1)
+            direction = "lower" if past_after < past_now else "higher" if past_after > past_now else "the same"
+            headline.markdown(
+                f"**Past return: {direction}.** Over the same {span} years, your holdings at today's weights returned "
+                f"{past_now:.1f}% a year; after these changes, {past_after:.1f}%. This is history, not a forecast, and plays no "
+                "part in choosing the trades.".replace("-", "−")
+            )
             names = {True: "Swap", False: "New money"}
             curve = pd.DataFrame(
                 [{"How": names[s], "Move (%)": 0, "Swing (%)": plan["now"]} for s in names]

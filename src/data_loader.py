@@ -2705,6 +2705,13 @@ def _calmer_solve(
     return change @ result.x if result.success else None
 
 
+def past_yearly_return(returns: pd.DataFrame, weights: np.ndarray) -> float:
+    """Compound yearly return (%) these fixed `weights` would have earned over `returns` (weekly, same column order).
+    A week without a price counts as no change. History only: nothing uses it to choose weights."""
+    weekly = returns.fillna(0.0).to_numpy() @ weights
+    return float((np.prod(1 + weekly) ** (52 / len(weekly)) - 1) * 100)
+
+
 def calmer_portfolio(
     returns: pd.DataFrame, holdings: pd.DataFrame, move: float, selling: bool = True, max_weight: float = 0.05,
     max_industry: float = 0.25, min_trade: float = CALMER_MIN_TRADE,
@@ -2717,7 +2724,8 @@ def calmer_portfolio(
     Trades under `min_trade` are dropped and the rest solved again, so the list stays short.
 
     Returns None if it can't be solved, else `now` and `after` (yearly swing in %, unshrunk, so `now` equals
-    portfolio_swings()'s), `weights` (after, by symbol) and `trades` (frame: Symbol, Change, Amount, Shares,
+    portfolio_swings()'s), `past_now` and `past_after` (compound yearly return in %, over the same weeks, at today's
+    weights and after; information only, never used to choose), `weights` (after, by symbol) and `trades` (frame: Symbol, Change, Amount, Shares,
     Weight now (%), Weight after (%), Gain booked; sales first, largest first).
     """
     held = holdings[holdings["Symbol"].isin(returns.columns) & (holdings["Current Value"] > 0)].drop_duplicates("Symbol")
@@ -2762,6 +2770,8 @@ def calmer_portfolio(
     return {
         "now": float(np.sqrt(start @ raw @ start)) * 100,
         "after": float(np.sqrt(weights @ raw @ weights)) * 100,
+        "past_now": past_yearly_return(moves, start),
+        "past_after": past_yearly_return(moves, weights),
         "weights": pd.Series(weights, index=held["Symbol"].to_numpy()),
         "trades": trades.drop(columns="buy").reset_index(drop=True),
         "value": float(value),

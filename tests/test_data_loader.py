@@ -5,6 +5,7 @@ import pytest
 from data_loader import (
     calmer_backtest,
     calmer_portfolio,
+    past_yearly_return,
     BOTTOM_UP_BS_ROWS,
     BOTTOM_UP_IS_ROWS,
     CCP_EXTRA_CACHE_ROWS,
@@ -4831,3 +4832,25 @@ def test_calmer_backtest_without_enough_history_is_empty():
     returns, holdings = _calmer_inputs(weeks=60)
     prices = ((1 + returns).cumprod() * 100).rename_axis("Date").reset_index()
     assert calmer_backtest(prices, holdings, min_holdings=2).empty
+
+
+def test_past_yearly_return_compounds_fixed_weights():
+    returns = pd.DataFrame({"AAA": [0.01] * 104, "BBB": [0.03] * 104})
+    assert past_yearly_return(returns, np.array([0.5, 0.5])) == pytest.approx((1.02 ** 52 - 1) * 100)
+    gap = pd.DataFrame({"AAA": [0.10, float("nan")]})  # no price = no change
+    assert past_yearly_return(gap, np.array([1.0])) == pytest.approx((1.10 ** 26 - 1) * 100)
+
+
+def test_calmer_portfolio_reports_past_return_without_using_it():
+    returns, holdings = _calmer_inputs()
+    plan = calmer_portfolio(returns, holdings, 0.2, max_weight=0.5, max_industry=1.0)
+    symbols = plan["weights"].index.tolist()
+    start = np.array([0.7, 0.1, 0.1, 0.1])
+    assert plan["past_now"] == pytest.approx(past_yearly_return(returns[symbols], start))
+    assert plan["past_after"] == pytest.approx(past_yearly_return(returns[symbols], plan["weights"].to_numpy()))
+
+    # A steady extra gain changes the past return, but no covariance, so the trades stay the same.
+    lucky = returns.assign(BBB=returns["BBB"] + 0.01)
+    again = calmer_portfolio(lucky, holdings, 0.2, max_weight=0.5, max_industry=1.0)
+    pd.testing.assert_series_equal(again["weights"], plan["weights"], atol=1e-3)
+    assert again["past_after"] > plan["past_after"]
