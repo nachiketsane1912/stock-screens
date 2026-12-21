@@ -950,3 +950,99 @@ def render_promised_delivered(frame):
         alt.Chart(frame).mark_text(align="left", dx=8, fontSize=14).encode(x=x, y=y, yOffset=offset, text="Label:N"),
     ).properties(height=80 * len(approaches) + 30).configure_view(strokeWidth=0)
     st.altair_chart(chart, width="stretch")
+
+
+INK, ALERT, MUTED, PALE = "#1E3A5F", "#B23A0A", "#7A8494", "#9DB4C8"
+
+
+def render_sparkline(values, alert=False, mark=None):
+    """A small line with a dot on the last value, for a tile. `mark` draws a dashed reference level (PMI's 50)."""
+    frame = pd.DataFrame({"Month": values.index, "Value": values.to_numpy()})
+    low, high = frame["Value"].min(), frame["Value"].max()
+    if mark is not None:
+        low, high = min(low, mark), max(high, mark)
+    spread = max(high - low, abs(high) * 0.03)  # a nearly flat series should look flat
+    scale = alt.Scale(domain=[(low + high - spread) / 2 - spread * 0.12, (low + high + spread) / 2 + spread * 0.12], nice=False, zero=False)
+    color = ALERT if alert else INK
+    base = alt.Chart(frame).encode(
+        x=alt.X("Month:T", axis=None), y=alt.Y("Value:Q", axis=None, scale=scale),
+        tooltip=[alt.Tooltip("Month:T", format="%b %Y"), alt.Tooltip("Value:Q", format=",.2f")])
+    layers = [base.mark_line(color=color, strokeWidth=2.5), alt.Chart(frame.tail(1)).mark_point(filled=True, opacity=1, size=70, color=color).encode(
+        x=alt.X("Month:T", axis=None), y=alt.Y("Value:Q", axis=None, scale=scale))]
+    if mark is not None:
+        layers.insert(0, alt.Chart(pd.DataFrame({"y": [mark]})).mark_rule(strokeDash=[4, 4], color="#A9B1BD").encode(y=alt.Y("y:Q", axis=None, scale=scale)))
+    st.altair_chart(alt.layer(*layers).properties(height=64).configure_view(strokeWidth=0), width="stretch")
+
+
+def render_profit_breadth(breadth):
+    """Share of companies whose profit grew, by quarter: yours (solid) and all listed (dashed). From profit_breadth()."""
+    frame = breadth.rename(columns={"Yours (%)": "Yours", "All listed (%)": "All listed"}).melt(
+        id_vars="Quarter", value_vars=["Yours", "All listed"], var_name="Line", value_name="Share").dropna()
+    order = breadth["Quarter"].tolist()
+    low = math.floor((frame["Share"].min() - 4) / 10) * 10
+    x = alt.X("Quarter:N", sort=order, title=None, axis=alt.Axis(values=order[::4] + order[-1:], labelAngle=0, ticks=False, labelPadding=8))
+    y = alt.Y("Share:Q", title=None, scale=alt.Scale(domain=[max(low, 0), 100]), axis=alt.Axis(labelExpr="datum.label + '%'", tickCount=5))
+    names = ["Yours", "All listed"]
+    color = alt.Color("Line:N", scale=alt.Scale(domain=names, range=[INK, MUTED]), legend=None)
+    dash = alt.StrokeDash("Line:N", scale=alt.Scale(domain=names, range=[[1, 0], [6, 5]]), legend=None)
+    ends = frame[frame["Quarter"] == order[-1]].assign(Label=lambda f: [f"{n} {v:.0f}%" for n, v in zip(f["Line"], f["Share"])])
+    chart = alt.layer(
+        alt.Chart(frame).mark_line(strokeWidth=3).encode(x=x, y=y, color=color, strokeDash=dash, tooltip=["Quarter", "Line", alt.Tooltip("Share:Q", format=".0f", title="Profit grew, %")]),
+        alt.Chart(ends).mark_text(align="left", dx=10, fontSize=14, fontWeight="bold").encode(x=x, y=y, text="Label:N", color=color),
+    ).properties(height=300, padding={"right": 10}).configure_view(strokeWidth=0)
+    st.altair_chart(chart, width="stretch")
+
+
+def render_category_changes(changes, limit):
+    """One bar per CPI category, labelled with its change; orange above `limit`. From cpi_category_changes()."""
+    frame = changes.assign(Label=[f"{v:+.1f}%".replace("-", "−") for v in changes["Change (%)"]], Over=changes["Change (%)"] > limit)
+    frame["End"] = frame["Change (%)"].clip(lower=0)
+    low, high = min(0.0, float(frame["Change (%)"].min())), max(float(frame["Change (%)"].max()), 1.0)
+    scale = alt.Scale(domain=[low * 1.1, high * 1.2], nice=False)
+    y = alt.Y("Category:N", sort=frame["Category"].tolist(), title=None, axis=alt.Axis(labelLimit=200, labelFontSize=14, ticks=False, domain=False, labelPadding=10))
+    base = alt.Chart(frame).encode(y=y, tooltip=["Category", alt.Tooltip("Change (%):Q", format="+.1f")])
+    chart = alt.layer(
+        base.mark_bar(height=14).encode(x=alt.X("Change (%):Q", scale=scale, axis=None), color=alt.condition("datum.Over", alt.value("#C2410C"), alt.value(PALE))),
+        base.mark_text(align="left", dx=8, fontSize=14).encode(x=alt.X("End:Q", scale=scale), text="Label:N"),
+    ).properties(height=30 * len(frame) + 10).configure_view(strokeWidth=0)
+    st.altair_chart(chart, width="stretch")
+
+
+def render_year_line(values, name):
+    """One measure by fiscal year, in %, with the last value labelled."""
+    frame = pd.DataFrame({"Year": [str(i) for i in values.index], "Value": values.to_numpy()}).dropna()
+    low, high = frame["Value"].min(), frame["Value"].max()
+    gap = max(high - low, 1) * 0.15
+    x = alt.X("Year:N", sort=frame["Year"].tolist(), title=None, axis=alt.Axis(labelAngle=0, ticks=False, labelPadding=8, labelOverlap=True))
+    y = alt.Y("Value:Q", title=None, scale=alt.Scale(domain=[low - gap, high + gap], zero=False), axis=alt.Axis(labelExpr="datum.label + '%'", tickCount=5))
+    chart = alt.layer(
+        alt.Chart(frame).mark_line(strokeWidth=3, color=INK).encode(x=x, y=y, tooltip=["Year", alt.Tooltip("Value:Q", format=".1f", title=name)]),
+        alt.Chart(frame.tail(1).assign(Label=lambda f: [f"{v:.1f}%" for v in f["Value"]])).mark_text(align="left", dx=10, fontSize=14, fontWeight="bold", color=INK).encode(x=x, y=y, text="Label:N"),
+    ).properties(height=330, padding={"right": 10}).configure_view(strokeWidth=0)
+    st.altair_chart(chart, width="stretch")
+
+
+def render_rate_history(lines, unit="%", steps=()):
+    """Long daily or monthly lines, each labelled at its right end. `lines`: name -> Series by date; names in `steps` hold
+    their value until the next change (the repo rate). unit "₹" puts the sign in front."""
+    names = list(lines)
+    frame = pd.concat([pd.DataFrame({"Date": s.index, "Value": s.to_numpy(), "Line": n}) for n, s in lines.items()], ignore_index=True)
+    text = (lambda v: f"₹{v:.2f}") if unit == "₹" else (lambda v: f"{v:.2f}%")
+    low, high = frame["Value"].min(), frame["Value"].max()
+    gap = max(high - low, 0.5) * 0.08
+    x = alt.X("Date:T", title=None, axis=alt.Axis(tickCount=6, grid=False))
+    y = alt.Y("Value:Q", title=None, scale=alt.Scale(domain=[low - gap, high + gap], zero=False, nice=False),
+              axis=alt.Axis(labelExpr="'₹' + datum.label" if unit == "₹" else "datum.label + '%'", tickCount=5))
+    color = alt.Color("Line:N", scale=alt.Scale(domain=names, range=[INK, "#C05F1C"][:len(names)]), legend=None)
+    ends = pd.DataFrame([{"Date": s.index[-1], "Value": s.iloc[-1], "Line": n, "Label": f"{n} {text(s.iloc[-1])}" if len(names) > 1 else text(s.iloc[-1])} for n, s in lines.items()])
+    ends["Spot"] = ends["Value"]
+    if len(ends) == 2 and abs(ends["Value"].diff().iloc[1]) < (high - low + 2 * gap) * 0.07:  # keep two labels apart
+        push = (high - low + 2 * gap) * 0.035
+        top = ends["Value"].idxmax()
+        ends["Spot"] = [ends["Value"].mean() + (push if i == top else -push) for i in ends.index]
+    tooltip = ["Line", alt.Tooltip("Date:T", format="%d %b %Y"), alt.Tooltip("Value:Q", format=".2f")]
+    layers = [alt.Chart(frame[frame["Line"] == n]).mark_line(strokeWidth=2.5, interpolate="step-after" if n in steps else "linear").encode(
+        x=x, y=y, color=color, tooltip=tooltip) for n in names]
+    layers.append(alt.Chart(ends).mark_text(align="left", dx=8, fontSize=14, fontWeight="bold").encode(
+        x=x, y=alt.Y("Spot:Q", scale=alt.Scale(domain=[low - gap, high + gap], zero=False, nice=False)), text="Label:N", color=color))
+    st.altair_chart(alt.layer(*layers).properties(height=300, padding={"right": 10}).configure_view(strokeWidth=0), width="stretch")

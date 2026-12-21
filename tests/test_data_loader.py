@@ -34,7 +34,6 @@ from data_loader import (
     company_metric_table,
     company_vantage_metrics,
     annualized_mean_covariance,
-    cpi_basket_ranking,
     efficient_frontier_from_returns,
     evaluate_screens_for_company,
     failure_detail,
@@ -49,9 +48,6 @@ from data_loader import (
     industry_revenue_concentration_trend,
     industry_scalar_thresholds,
     load_universe_cache,
-    macro_latest_snapshot,
-    macro_trend_frame,
-    macro_yoy_frame,
     magic_formula_excluded,
     magic_formula_exclusion_detail,
     magic_formula_inputs,
@@ -3662,174 +3658,6 @@ def test_portfolio_screen_overlay_includes_underestimated_column():
 
     assert "Underestimated" in overlay.columns
     assert overlay.iloc[0]["Underestimated"] == True  # noqa: E712
-
-
-# --- macro_trend_frame ---------------------------------------------------------
-
-def test_macro_trend_frame_orders_chronologically():
-    table = pd.DataFrame({"IIP": [130.0, 125.0, 120.0]}, index=["26-03", "26-02", "26-01"])
-
-    result = macro_trend_frame(table, ["IIP"])
-
-    assert list(result.index) == ["26-01", "26-02", "26-03"]
-    assert result.loc["26-01", "IIP"] == 120.0
-    assert result.loc["26-02", "IIP"] == 125.0
-    assert result.loc["26-03", "IIP"] == 130.0
-
-
-def test_macro_trend_frame_missing_column_is_all_nan():
-    table = pd.DataFrame({"IIP": [130.0, 125.0]}, index=["26-02", "26-01"])
-
-    result = macro_trend_frame(table, ["IIP", "GDP"])
-
-    assert list(result.columns) == ["IIP", "GDP"]
-    assert result["GDP"].isna().all()
-
-
-# --- macro_yoy_frame -----------------------------------------------------------
-
-def test_macro_yoy_frame_computes_pct_change_after_enough_periods():
-    # periods_back=2: the 3rd (chronologically) reading is comparable to the 1st.
-    table = pd.DataFrame({"IIP": [110.0, 105.0, 100.0]}, index=["26-03", "26-02", "26-01"])
-
-    result = macro_yoy_frame(table, ["IIP"], periods_back=2)
-
-    assert list(result.index) == ["26-01", "26-02", "26-03"]
-    assert pd.isna(result.loc["26-01", "IIP"])
-    assert pd.isna(result.loc["26-02", "IIP"])
-    assert result.loc["26-03", "IIP"] == pytest.approx((110.0 - 100.0) / 100.0 * 100)
-
-
-def test_macro_yoy_frame_nan_when_not_enough_periods_yet():
-    # Only 3 months of data, periods_back=12 (a real YoY window) -> nothing comparable yet.
-    table = pd.DataFrame({"IIP": [110.0, 105.0, 100.0]}, index=["26-03", "26-02", "26-01"])
-
-    result = macro_yoy_frame(table, ["IIP"], periods_back=12)
-
-    assert result["IIP"].isna().all()
-
-
-def test_macro_yoy_frame_missing_column_is_all_nan():
-    table = pd.DataFrame({"IIP": [130.0, 125.0]}, index=["26-02", "26-01"])
-
-    result = macro_yoy_frame(table, ["IIP", "GDP"], periods_back=1)
-
-    assert list(result.columns) == ["IIP", "GDP"]
-    assert result["GDP"].isna().all()
-
-
-def test_macro_yoy_frame_zero_prior_value_is_nan_not_crash():
-    table = pd.DataFrame({"CPI": [10.0, 0.0]}, index=["26-02", "26-01"])
-
-    result = macro_yoy_frame(table, ["CPI"], periods_back=1)
-
-    assert pd.isna(result.loc["26-02", "CPI"])
-
-
-# --- macro_latest_snapshot -------------------------------------------------------
-
-def test_macro_latest_snapshot_matches_hand_computed_values():
-    table = pd.DataFrame({"FX reserves - USD Bn": [640.0, 620.0, 600.0]}, index=["26-03", "26-02", "26-01"])
-
-    result = macro_latest_snapshot(table)
-    row = result[result["Parameter"] == "FX reserves - USD Bn"].iloc[0]
-
-    assert row["Latest Date"] == "26-03"
-    assert row["Latest Value"] == 640.0
-    assert row["Prior Date"] == "26-02"
-    assert row["Prior Value"] == 620.0
-    assert row["Change"] == 20.0
-    assert row["Change (%)"] == pytest.approx(20 / 620 * 100, abs=0.01)
-
-
-def test_macro_latest_snapshot_falls_back_past_nan_latest_column():
-    # GDP-style: most-recent column is NaN (quarterly data lagging a monthly sheet).
-    table = pd.DataFrame({"GDP": [float("nan"), 0.078, 0.075]}, index=["26-03", "26-02", "26-01"])
-
-    result = macro_latest_snapshot(table)
-    row = result[result["Parameter"] == "GDP"].iloc[0]
-
-    assert row["Latest Date"] == "26-02"
-    assert row["Latest Value"] == 0.078
-    assert row["Prior Date"] == "26-01"
-    assert row["Prior Value"] == 0.075
-
-
-def test_macro_latest_snapshot_fewer_than_two_readings_is_nan():
-    table = pd.DataFrame({"Manufacturing PMI": [55.0, float("nan"), float("nan")]}, index=["26-03", "26-02", "26-01"])
-
-    result = macro_latest_snapshot(table)
-    row = result[result["Parameter"] == "Manufacturing PMI"].iloc[0]
-
-    assert row["Latest Value"] == 55.0
-    assert pd.isna(row["Prior Value"])
-    assert pd.isna(row["Change"])
-    assert pd.isna(row["Change (%)"])
-
-
-def test_macro_latest_snapshot_all_nan_parameter():
-    table = pd.DataFrame({"Services PMI": [float("nan"), float("nan")]}, index=["26-02", "26-01"])
-
-    result = macro_latest_snapshot(table)
-    row = result[result["Parameter"] == "Services PMI"].iloc[0]
-
-    assert pd.isna(row["Latest Value"])
-    assert pd.isna(row["Latest Date"])
-    assert pd.isna(row["Prior Value"])
-
-
-def test_macro_latest_snapshot_zero_prior_value_change_pct_is_nan():
-    table = pd.DataFrame({"CPI": [10.0, 0.0]}, index=["26-02", "26-01"])
-
-    result = macro_latest_snapshot(table)
-    row = result[result["Parameter"] == "CPI"].iloc[0]
-
-    assert row["Change"] == 10.0
-    assert pd.isna(row["Change (%)"])
-
-
-# --- cpi_basket_ranking ----------------------------------------------------------
-
-def test_cpi_basket_ranking_orders_by_cumulative_pct_change_descending():
-    table = pd.DataFrame({
-        "Food and beverages": [112.0, 108.0, 100.0],  # +12% earliest(100)->latest(112)
-        "Health": [103.0, 101.0, 100.0],               # +3%
-        "Transport": [95.0, 98.0, 100.0],              # -5%
-    }, index=["26-03", "26-02", "26-01"])
-
-    result = cpi_basket_ranking(table)
-    ranked = result[result["Change (%)"].notna()]
-
-    assert list(ranked["Category"]) == ["Food and beverages", "Health", "Transport"]
-    assert ranked.iloc[0]["Change (%)"] == pytest.approx(12.0)
-    assert ranked.iloc[1]["Change (%)"] == pytest.approx(3.0)
-    assert ranked.iloc[2]["Change (%)"] == pytest.approx(-5.0)
-    assert ranked.iloc[0]["Earliest Date"] == "26-01"
-    assert ranked.iloc[0]["Latest Date"] == "26-03"
-
-
-def test_cpi_basket_ranking_missing_category_is_nan_and_sorted_last():
-    table = pd.DataFrame({"Food and beverages": [112.0, 100.0]}, index=["26-02", "26-01"])
-    # every other CPI_BASKET_CATEGORIES entry is absent from `table`
-
-    result = cpi_basket_ranking(table)
-
-    assert result.iloc[0]["Category"] == "Food and beverages"
-    assert result.iloc[0]["Change (%)"] == pytest.approx(12.0)
-    assert result["Change (%)"].iloc[1:].isna().all()
-    assert set(result["Category"]) == set(CPI_BASKET_CATEGORIES)
-    assert len(result) == len(CPI_BASKET_CATEGORIES)
-
-
-def test_cpi_basket_ranking_single_reading_is_nan():
-    table = pd.DataFrame({"Health": [100.0]}, index=["26-01"])
-
-    result = cpi_basket_ranking(table)
-    row = result[result["Category"] == "Health"].iloc[0]
-
-    assert pd.isna(row["Change (%)"])
-    assert row["Latest Value"] == 100.0
-    assert pd.isna(row["Earliest Value"])
 
 
 # --- pmi_status --------------------------------------------------------------------

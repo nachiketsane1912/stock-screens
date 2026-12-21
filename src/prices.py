@@ -146,3 +146,17 @@ def coverage(symbols: Iterable[str]) -> dict | None:
         "last_date": last.max(),
         "since_start": int((first == first.min()).sum()),
     }
+
+
+def macro_daily() -> dict[str, pd.Series]:
+    """The store's rupee and interest rates by date: any of "USDINR", "REPO", "GSEC10Y" that have been fetched."""
+    if store is None or not hasattr(store, "macro"):  # no store, or one from before fetch_macro.py
+        return {}
+    return {name: store.macro(name) for name in store.MACRO_SERIES if store_paths.macro_file(name).exists()}
+
+
+def macro_monthly() -> pd.DataFrame:
+    """The same by month, under the Macro sheet's labels (data_loader.RUPEE, REPO, BOND_YIELD). Empty when never fetched."""
+    if store is None or not hasattr(store, "macro_monthly"):
+        return pd.DataFrame()
+    return store.macro_monthly()

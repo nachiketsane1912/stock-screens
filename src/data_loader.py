@@ -5134,122 +5134,6 @@ def _numeric_column(table: pd.DataFrame, name: str) -> pd.Series:
     return pd.to_numeric(table[name], errors="coerce")
 
 
-def macro_trend_frame(table: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
-    """Select columns from a macro_table-shaped frame and reverse to
-    chronological (oldest-first) order for a line chart — the column-oriented
-    analogue of build_trend_frame (which reverses IS/BS's *columns*/periods;
-    here it's macro_table's *rows*/dates that get reversed, since the shape is
-    transposed relative to IS/BS). A column absent from `table` comes back
-    all-NaN rather than raising, same convention as build_trend_frame.
-    """
-    chronological = list(reversed(table.index))
-    data = {col: _numeric_column(table, col).reindex(chronological) for col in columns}
-    return pd.DataFrame(data, index=chronological)
-
-
-def macro_yoy_frame(table: pd.DataFrame, columns: list[str], periods_back: int = 12) -> pd.DataFrame:
-    """Year-over-year (or, for a different `periods_back`, N-period) % change
-    of selected macro_table columns, in chronological (oldest-first) order for
-    a line chart — the % analogue of macro_trend_frame. Each date's value is
-    compared to the reading `periods_back` rows earlier in this monthly sheet
-    (12 = a year ago); NaN wherever that earlier reading doesn't exist yet — a
-    gap that closes on its own as more months are appended to the Macro sheet.
-    """
-    chronological = list(reversed(table.index))
-    data = {}
-    for col in columns:
-        values = _numeric_column(table, col).reindex(chronological)
-        prior = values.shift(periods_back)
-        data[col] = _safe_divide(values - prior, prior) * 100
-    return pd.DataFrame(data, index=chronological)
-
-
-MACRO_SNAPSHOT_COLUMNS = [
-    "Parameter", "Latest Date", "Latest Value", "Prior Date", "Prior Value", "Change", "Change (%)",
-]
-
-
-def macro_latest_snapshot(table: pd.DataFrame) -> pd.DataFrame:
-    """One row per parameter (table's columns) summarizing its two most recent
-    non-null readings, found independently per parameter since different
-    parameters can have different numbers of non-null readings (e.g. GDP is
-    quarterly, so its most-recent column is often NaN while monthly
-    parameters are current — "Latest" means the newest non-null reading, not
-    just table's first row).
-
-    Latest Value / Latest Date = the newest non-null reading and its date
-    Prior Value / Prior Date = the next-newest non-null reading before that
-    Change = Latest Value - Prior Value
-    Change (%) = Change / Prior Value * 100
-
-    A parameter needs >=1 non-null reading for Latest, >=2 for
-    Prior/Change/Change (%); short of that, those fields are NaN.
-    """
-    rows = []
-    for param in table.columns:
-        non_null = _numeric_column(table, param).dropna()  # table's row order: most-recent-first
-
-        latest_date = non_null.index[0] if len(non_null) >= 1 else float("nan")
-        latest_value = non_null.iloc[0] if len(non_null) >= 1 else float("nan")
-        prior_date = non_null.index[1] if len(non_null) >= 2 else float("nan")
-        prior_value = non_null.iloc[1] if len(non_null) >= 2 else float("nan")
-
-        if len(non_null) >= 2:
-            change = round(latest_value - prior_value, 2)
-            change_pct = round(change / prior_value * 100, 2) if prior_value != 0 else float("nan")
-        else:
-            change = float("nan")
-            change_pct = float("nan")
-
-        rows.append({
-            "Parameter": param, "Latest Date": latest_date, "Latest Value": latest_value,
-            "Prior Date": prior_date, "Prior Value": prior_value, "Change": change, "Change (%)": change_pct,
-        })
-
-    return pd.DataFrame(rows, columns=MACRO_SNAPSHOT_COLUMNS)
-
-
-CPI_BASKET_RANKING_COLUMNS = [
-    "Category", "Earliest Date", "Earliest Value", "Latest Date", "Latest Value", "Change (%)",
-]
-
-
-def cpi_basket_ranking(table: pd.DataFrame) -> pd.DataFrame:
-    """CPI_BASKET_CATEGORIES ranked by cumulative % change from each
-    category's earliest available reading to its latest (independently per
-    category, like macro_latest_snapshot) — descending, biggest mover first.
-    With only a handful of months of history, earliest-to-latest is more
-    meaningful than a single month-over-month change.
-
-    Change (%) = (Latest Value - Earliest Value) / Earliest Value * 100
-    NaN (sorted last) for a category with fewer than 2 non-null readings, or
-    absent from `table` entirely.
-    """
-    rows = []
-    for category in CPI_BASKET_CATEGORIES:
-        non_null = _numeric_column(table, category).dropna()  # most-recent-first order
-
-        if len(non_null) >= 2:
-            latest_date, latest_value = non_null.index[0], non_null.iloc[0]
-            earliest_date, earliest_value = non_null.index[-1], non_null.iloc[-1]
-            change_pct = (
-                round((latest_value - earliest_value) / earliest_value * 100, 2)
-                if earliest_value != 0 else float("nan")
-            )
-        else:
-            latest_date = non_null.index[0] if len(non_null) == 1 else float("nan")
-            latest_value = non_null.iloc[0] if len(non_null) == 1 else float("nan")
-            earliest_date, earliest_value, change_pct = float("nan"), float("nan"), float("nan")
-
-        rows.append({
-            "Category": category, "Earliest Date": earliest_date, "Earliest Value": earliest_value,
-            "Latest Date": latest_date, "Latest Value": latest_value, "Change (%)": change_pct,
-        })
-
-    result = pd.DataFrame(rows, columns=CPI_BASKET_RANKING_COLUMNS)
-    return result.sort_values("Change (%)", ascending=False, na_position="last").reset_index(drop=True)
-
-
 def pmi_status(value: float) -> str:
     """Translate a PMI diffusion-index reading into its industry-standard
     status: "Expansion" (>50), "Contraction" (<50), "No Change" (==50), or
@@ -5262,3 +5146,321 @@ def pmi_status(value: float) -> str:
     if value < 50:
         return "Contraction"
     return "No Change"
+
+
+# ---------------------------------------------------------------- Macro page
+
+MACRO_LOOKBACK = 6  # months: "rates are up", "the rupee is weaker" and "reserves are down" compare with this long ago
+PRICE_LIMIT = 6.0  # % a year: the top of the RBI's target range
+RUPEE_FALL = 3.0  # % weaker over the lookback counts as weakening
+RESERVES_FALL = 5.0  # % below the lookback's peak counts as falling
+YIELD_RISE = 0.5  # points: a 10-year yield up this much over the lookback counts as dearer borrowing
+THIN_MARGIN = 10.0  # operating margin, %
+LOW_COVER = 3.0  # interest cover, times
+EXPORT_INDUSTRIES = {"IT - Software", "Pharmaceuticals & Biotechnology"}
+OFFICIAL_INFLATION = "CPI inflation (% YoY)"  # optional row in the Macro sheet
+RUPEE, REPO, BOND_YIELD = "USD/INR", "Repo rate (%)", "10-year bond yield (%)"
+
+
+def add_store_macro(table: pd.DataFrame, monthly: pd.DataFrame) -> pd.DataFrame:
+    """macro_table() plus the Market data store's monthly rupee and rates (prices.macro_monthly), newest month first.
+    Where the sheet has a row of the same name, the store's values win and the sheet's fill the gaps."""
+    if monthly.empty:
+        return table
+    out = table.copy()
+    out.index = pd.to_datetime(out.index)
+    out = out.reindex(out.index.union(monthly.index).sort_values(ascending=False))
+    for column in monthly.columns:
+        ours = pd.to_numeric(monthly[column], errors="coerce").reindex(out.index)
+        out[column] = ours.combine_first(_numeric_column(out, column))
+    return out
+
+
+def macro_values(table: pd.DataFrame, name: str) -> pd.Series:
+    """One parameter's readings, oldest first, without blanks."""
+    values = _numeric_column(table, name).dropna()
+    values.index = pd.to_datetime(values.index)
+    return values.astype(float).sort_index()
+
+
+def _months_ago(values: pd.Series, months: int) -> float:
+    """The reading `months` before the latest one; NaN when that month is missing."""
+    return float(values.get(values.index[-1] - pd.DateOffset(months=months), float("nan"))) if len(values) else float("nan")
+
+
+def price_rise(table: pd.DataFrame) -> dict | None:
+    """How fast consumer prices are rising, % a year. The official yearly figure if the sheet has it for the latest CPI
+    month, else the index against a year earlier, else the last three months at a yearly pace (not seasonally adjusted).
+    {"value", "official" (bool: a true yearly rate), "month"}, or None with under four months."""
+    index, official = macro_values(table, "CPI"), macro_values(table, OFFICIAL_INFLATION)
+    if len(official) and (index.empty or official.index[-1] >= index.index[-1]):
+        return {"value": float(official.iloc[-1]), "official": True, "month": official.index[-1]}
+    if index.empty:
+        return None
+    for months, power in ((12, 1), (3, 4)):
+        before = _months_ago(index, months)
+        if before > 0:
+            return {"value": ((index.iloc[-1] / before) ** power - 1) * 100, "official": months == 12, "month": index.index[-1]}
+    return None
+
+
+def reserves_fall(table: pd.DataFrame) -> dict | None:
+    """Foreign reserves against their highest month of the last MACRO_LOOKBACK + 1: latest, peak, peak_month, fall (%)."""
+    values = macro_values(table, "FX reserves - USD Bn")
+    if values.empty:
+        return None
+    recent = values[values.index >= values.index[-1] - pd.DateOffset(months=MACRO_LOOKBACK)]
+    return {"latest": float(values.iloc[-1]), "peak": float(recent.max()), "peak_month": recent.idxmax(),
+            "fall": float((1 - values.iloc[-1] / recent.max()) * 100)}
+
+
+def macro_signals(table: pd.DataFrame) -> dict[str, dict]:
+    """Four pressures -> {"on": True, False or None (no data), "why"}: prices, rates, rupee, activity."""
+    unknown = {"on": None, "why": "No figures"}
+    out = dict.fromkeys(["prices", "rates", "rupee", "activity"], unknown)
+
+    rise = price_rise(table)
+    if rise:
+        out["prices"] = {"on": bool(rise["value"] > PRICE_LIMIT), "why": (
+            f"Prices up {rise['value']:.1f}% in a year" if rise["official"] else f"Prices rising at {rise['value']:.1f}% a year")}
+
+    repo, bond = macro_values(table, REPO), macro_values(table, BOND_YIELD)
+    moves = {name: s.iloc[-1] - _months_ago(s, MACRO_LOOKBACK) for name, s in (("repo", repo), ("bond", bond)) if len(s)}
+    if pd.notna(moves.get("repo", float("nan"))):
+        move = moves["repo"]
+        since = f"{repo.index[-1] - pd.DateOffset(months=MACRO_LOOKBACK):%B}"
+        out["rates"] = {"on": bool(move > 0), "why": f"RBI rate {repo.iloc[-1]:.2f}%, " + (
+            f"{'up' if move > 0 else 'down'} {abs(move):.2f} points since {since}" if abs(move) > 1e-9 else f"unchanged since {since}")}
+    if moves.get("bond", 0) >= YIELD_RISE and not out["rates"]["on"]:
+        out["rates"] = {"on": True, "why": f"10-year bond yield up {moves['bond']:.1f} points in six months"}
+
+    rupee, reserves = macro_values(table, RUPEE), reserves_fall(table)
+    weaker = (rupee.iloc[-1] / _months_ago(rupee, MACRO_LOOKBACK) - 1) * 100 if len(rupee) else float("nan")
+    thinner = reserves is not None and reserves["fall"] >= RESERVES_FALL
+    parts = []
+    if pd.notna(weaker):
+        parts.append("Rupee steady over six months" if abs(weaker) < 0.5 else
+                     f"Rupee {'down' if weaker > 0 else 'up'} {abs(weaker):.1f}% in six months")
+    if thinner:
+        joiner = ", but reserves" if parts and weaker < RUPEE_FALL else ", and reserves" if parts else "Reserves"
+        parts.append(f"{joiner} down {reserves['fall']:.0f}%" + ("" if parts else f" since {reserves['peak_month']:%B}"))
+    if parts or reserves:
+        out["rupee"] = {"on": bool(weaker >= RUPEE_FALL or thinner), "why": "".join(parts) or "Reserves holding up"}
+
+    pmis = {n: macro_values(table, f"{n} PMI") for n in ("Manufacturing", "Services")}
+    pmis = {n: s.iloc[-1] for n, s in pmis.items() if len(s)}
+    if pmis:
+        low = [n for n, v in pmis.items() if v < 50]
+        out["activity"] = {"on": bool(low), "why": f"{' and '.join(low)} PMI below 50" if low else
+                           "Both PMIs above 50" if len(pmis) == 2 else f"{next(iter(pmis))} PMI above 50"}
+    return out
+
+
+def macro_headline(signals: dict[str, dict], table: pd.DataFrame) -> str:
+    """One sentence: activity first, then whatever is going the wrong way."""
+    on = lambda key: signals[key]["on"]  # noqa: E731
+    reserves, rupee = reserves_fall(table), macro_values(table, RUPEE)
+    weaker = len(rupee) and rupee.iloc[-1] / _months_ago(rupee, MACRO_LOOKBACK) - 1 >= RUPEE_FALL / 100
+    worries = [text for flag, text in (
+        (on("prices"), "prices are rising fast"), (on("rates"), "interest rates are going up"),
+        (weaker, "the rupee is weakening"),
+        (reserves is not None and reserves["fall"] >= RESERVES_FALL, "foreign reserves are falling")) if flag]
+    start = {True: "Activity is slowing", False: "Activity is growing", None: ""}[on("activity")]
+    listed = " and ".join([", ".join(worries[:-1]), worries[-1]] if len(worries) > 1 else worries)
+    if not worries:
+        return f"{start}, with no warning signs elsewhere" if start else "No warning signs in the figures here"
+    if not start:
+        return listed[0].upper() + listed[1:]
+    return f"{start}, {'and' if on('activity') else 'but'} {listed}"
+
+
+def macro_readings(table: pd.DataFrame) -> list[dict]:
+    """The page's tiles, in order; a parameter with no readings is left out.
+    name, value, reading, alert (bool), note, month, series (last 12, oldest first), mark (a reference level or None)."""
+    tiles = []
+
+    def add(name, values, value, reading, note, alert=False, mark=None):
+        tiles.append({"name": name, "value": value, "reading": reading, "alert": alert, "note": note,
+                      "month": values.index[-1], "series": values.tail(12), "mark": mark})
+
+    def before(values):
+        return values.iloc[-2] if len(values) > 1 else float("nan")
+
+    gdp = macro_values(table, "GDP") * 100  # kept as a fraction, repeated for each month of the quarter
+    if len(gdp):
+        last = _months_ago(gdp, 3)
+        move = gdp.iloc[-1] - last
+        add("Economic growth", gdp, f"{gdp.iloc[-1]:.1f}%",
+            "" if pd.isna(move) else "Steady" if abs(move) < 0.3 else "Faster" if move > 0 else "Slower",
+            "GDP against a year earlier." + (f" The quarter before was {last:.1f}%." if pd.notna(last) else ""), alert=bool(move <= -1))
+    for label, name in (("Factory activity", "Manufacturing PMI"), ("Services activity", "Services PMI")):
+        pmi = macro_values(table, name)
+        if len(pmi):
+            prior = before(pmi)
+            change = "" if pd.isna(prior) else f", {'up from' if pmi.iloc[-1] > prior else 'down from' if pmi.iloc[-1] < prior else 'same as'} {prior:.1f}"
+            add(label, pmi, f"{pmi.iloc[-1]:.1f}", {"Expansion": "Expanding", "Contraction": "Shrinking"}.get(pmi_status(pmi.iloc[-1]), "Flat"),
+                f"{name}{change}. Above 50 means growing.", alert=pmi.iloc[-1] < 50, mark=50)
+    iip = macro_values(table, "IIP")
+    if len(iip):
+        year, month = (iip.iloc[-1] / _months_ago(iip, 12) - 1) * 100, (iip.iloc[-1] / before(iip) - 1) * 100
+        move, span = (year, "in a year") if pd.notna(year) else (month, "in the month")
+        add("Industrial output", iip, f"{iip.iloc[-1]:.1f}", "" if pd.isna(move) else "Rising" if move > 0 else "Falling" if move < 0 else "Flat",
+            "IIP index" + (f", {'up' if move >= 0 else 'down'} {abs(move):.1f}% {span}." if pd.notna(move) else "."), alert=bool(year < 0))
+    cpi, rise = macro_values(table, "CPI"), price_rise(table)
+    if rise:
+        fast = rise["value"] > PRICE_LIMIT
+        add("Consumer prices", cpi if len(cpi) else macro_values(table, OFFICIAL_INFLATION), f"{rise['value']:+.1f}%".replace("-", "−"),
+            "Rising fast" if fast else "In range" if rise["value"] >= 2 else "Low",
+            ("CPI against a year earlier." if rise["official"] else "CPI over the last three months, as a yearly pace.") + " The RBI's limit is 6%.", alert=fast)
+    repo, bond = macro_values(table, REPO), macro_values(table, BOND_YIELD)
+    if len(repo):
+        move = repo.iloc[-1] - _months_ago(repo, MACRO_LOOKBACK)
+        add("RBI repo rate", repo, f"{repo.iloc[-1]:.2f}%", "" if pd.isna(move) else "Rising" if move > 0 else "Falling" if move < 0 else "Unchanged",
+            ("" if pd.isna(move) or not move else f"{'Up' if move > 0 else 'Down'} {abs(move):.2f} points in six months. ")
+            + (f"The 10-year bond yields {bond.iloc[-1]:.2f}% ({bond.index[-1]:%b})." if len(bond) else ""), alert=bool(move > 0))
+    rupee = macro_values(table, RUPEE)
+    if len(rupee):
+        move = (rupee.iloc[-1] / _months_ago(rupee, MACRO_LOOKBACK) - 1) * 100
+        year = (rupee.iloc[-1] / _months_ago(rupee, 12) - 1) * 100
+        add("Rupees per dollar", rupee, f"₹{rupee.iloc[-1]:.2f}",
+            "" if pd.isna(move) else "Steady" if abs(move) < 0.5 else "Rupee weaker" if move > 0 else "Rupee stronger",
+            " ".join(f"{abs(v):.1f}% {'weaker' if v > 0 else 'stronger'} {span}." for v, span in ((move, "in six months"), (year, "in a year")) if pd.notna(v)),
+            alert=bool(move >= RUPEE_FALL))
+    reserves = reserves_fall(table)
+    if reserves:
+        values = macro_values(table, "FX reserves - USD Bn")
+        falling, prior = reserves["fall"] >= RESERVES_FALL, before(values)
+        add("Foreign reserves", values, f"${reserves['latest']:.0f} bn",
+            "Falling" if falling else "" if pd.isna(prior) else "Rising" if values.iloc[-1] > prior else "Steady",
+            (f"Down ${reserves['peak'] - reserves['latest']:.0f} bn from {reserves['peak_month']:%B}. " if falling else "") + "A cushion for the rupee.", alert=falling)
+    return tiles
+
+
+def macro_exposures(holdings: pd.DataFrame, universe: pd.DataFrame, industry_sheet: pd.DataFrame, cyclical: set[str]) -> dict[str, pd.DataFrame]:
+    """The holdings most open to each pressure in macro_signals(), plus "exporters" (who may gain from a weaker rupee).
+    Each frame has Symbol and Weight (%), largest first. Margin and interest cover leave out financials, whose accounts
+    don't work that way, and holdings with no figure."""
+    figures = universe.drop_duplicates("Symbol").set_index("Symbol")
+    lookup = industry_sheet.drop_duplicates("Symbol").set_index("Symbol")
+    h = holdings.drop_duplicates("Symbol").set_index("Symbol")[["Weight (%)"]]
+    company = h.index.to_series().map(lookup["Macro-economic Sector"]) != FINANCIAL_SECTOR
+    industry = h.index.to_series().map(lookup["Industry"])
+    masks = {
+        "prices": company & (figures["OPM Y1 (%)"].reindex(h.index) < THIN_MARGIN),
+        "rates": company & (figures["InterestCoverage Latest (x)"].reindex(h.index) < LOW_COVER),
+        "rupee": industry == "Petroleum Products",
+        "activity": industry.isin(cyclical),
+        "exporters": industry.isin(EXPORT_INDUSTRIES),
+    }
+    return {key: h[mask].sort_values("Weight (%)", ascending=False).reset_index() for key, mask in masks.items()}
+
+
+def quarter_label(code: str) -> str:
+    """'Q227' -> 'Q2 FY27'."""
+    return f"Q{code[1]} FY{code[2:]}"
+
+
+def quarter_months(code: str) -> str:
+    """'Q227' -> 'July to September 2026'."""
+    quarter, year = int(code[1]), 2000 + int(code[2:])
+    months = {1: "April to June", 2: "July to September", 3: "October to December", 4: "January to March"}[quarter]
+    return f"{months} {year if quarter == 4 else year - 1}"
+
+
+def _year_before(code: str) -> str:
+    return f"{code[:2]}{int(code[2:]) - 1:02d}"
+
+
+def quarter_growth(quarter_sheet: pd.DataFrame, code: str) -> pd.DataFrame:
+    """Companies that reported sales in `code` (e.g. "Q227") and a year earlier, indexed by Symbol: Before and Now (net
+    profit, Cr), Grew (profit is higher), Sales growth (%). Zero sales means not reported."""
+    q = quarter_sheet.drop_duplicates("Symbol").set_index("Symbol")
+    old = _year_before(code)
+    columns = [f"Rev-{code}", f"Rev-{old}", f"Net-{code}", f"Net-{old}"]
+    if any(c not in q.columns for c in columns):
+        return pd.DataFrame(columns=["Before", "Now", "Grew", "Sales growth (%)"])
+    f = q[columns].apply(pd.to_numeric, errors="coerce").set_axis(["rev", "rev_old", "now", "before"], axis=1).dropna()
+    f = f[(f["rev"] > 0) & (f["rev_old"] > 0)]
+    return pd.DataFrame({"Before": f["before"], "Now": f["now"], "Grew": f["now"] > f["before"],
+                         "Sales growth (%)": (f["rev"] / f["rev_old"] - 1) * 100})
+
+
+def quarter_codes(quarter_sheet: pd.DataFrame, reported: float = 0.5) -> list[str]:
+    """Quarters that can be compared with a year earlier, newest first. The newest is skipped until at least `reported` of
+    the companies that reported a year earlier have reported again (early in a results season the few that have mislead)."""
+    codes = [c[4:] for c in quarter_sheet.columns if str(c).startswith("Rev-Q")]
+    codes = sorted((c for c in codes if _year_before(c) in codes), key=lambda c: (int(c[2:]), int(c[1])), reverse=True)
+    while codes:
+        old = pd.to_numeric(quarter_sheet[f"Rev-{_year_before(codes[0])}"], errors="coerce") > 0
+        new = pd.to_numeric(quarter_sheet[f"Rev-{codes[0]}"], errors="coerce") > 0
+        if old.any() and (new & old).sum() / old.sum() >= reported:
+            break
+        codes = codes[1:]
+    return codes
+
+
+def profit_breadth(quarter_sheet: pd.DataFrame, holdings: pd.DataFrame, quarters: int = 12) -> pd.DataFrame:
+    """Share of companies whose profit grew on a year earlier, oldest quarter first: Quarter, Code, Yours (%) (by value, at
+    today's weights, over holdings with figures), All listed (%) (by number)."""
+    weights = holdings.drop_duplicates("Symbol").set_index("Symbol")["Weight (%)"]
+    rows = []
+    for code in quarter_codes(quarter_sheet)[:quarters]:
+        g = quarter_growth(quarter_sheet, code)
+        mine = weights.reindex(g.index).dropna()
+        rows.append({"Quarter": quarter_label(code), "Code": code,
+                     "Yours (%)": mine[g.loc[mine.index, "Grew"]].sum() / mine.sum() * 100 if mine.sum() else float("nan"),
+                     "All listed (%)": g["Grew"].mean() * 100 if len(g) else float("nan")})
+    return pd.DataFrame(rows[::-1], columns=["Quarter", "Code", "Yours (%)", "All listed (%)"])
+
+
+def profit_fell(growth: pd.DataFrame, holdings: pd.DataFrame) -> pd.DataFrame:
+    """Your holdings whose profit fell, largest first: Symbol, Weight (%), Before, Now."""
+    f = holdings.drop_duplicates("Symbol")[["Symbol", "Weight (%)"]].merge(growth.rename_axis("Symbol").reset_index(), on="Symbol")
+    return f[~f["Grew"].astype(bool)].sort_values("Weight (%)", ascending=False)[["Symbol", "Weight (%)", "Before", "Now"]].reset_index(drop=True)
+
+
+def sector_growth(growth: pd.DataFrame, holdings: pd.DataFrame, industry_sheet: pd.DataFrame) -> pd.DataFrame:
+    """Per macro sector you hold, largest first: Sector, Weight (%), Sales growth (%) (median of all listed), Listed grew (%),
+    Yours grew (%) (by value, NaN with no figures)."""
+    sector = industry_sheet.drop_duplicates("Symbol").set_index("Symbol")["Macro-economic Sector"]
+    weights = holdings.drop_duplicates("Symbol").set_index("Symbol")["Weight (%)"]
+    rows = []
+    for name, weight in weights.groupby(weights.index.map(sector)).sum().sort_values(ascending=False).items():
+        g = growth[growth.index.map(sector) == name]
+        mine = weights.reindex(g.index).dropna()
+        rows.append({"Sector": name, "Weight (%)": weight, "Sales growth (%)": g["Sales growth (%)"].median(),
+                     "Listed grew (%)": g["Grew"].mean() * 100 if len(g) else float("nan"),
+                     "Yours grew (%)": mine[g.loc[mine.index, "Grew"]].sum() / mine.sum() * 100 if mine.sum() else float("nan")})
+    return pd.DataFrame(rows, columns=["Sector", "Weight (%)", "Sales growth (%)", "Listed grew (%)", "Yours grew (%)"])
+
+
+CPI_SHORT_NAMES = dict(zip(CPI_BASKET_CATEGORIES, [
+    "Food and drinks", "Tobacco and alcohol", "Clothing and footwear", "Housing, water and power", "Household goods", "Health",
+    "Transport", "Phones and internet", "Recreation and culture", "Education", "Restaurants and hotels", "Personal care"]))
+
+
+def cpi_category_changes(table: pd.DataFrame) -> tuple[pd.DataFrame, pd.Timestamp | None, bool]:
+    """(Category and Change (%), largest first; the month compared with; True when that is a year earlier).
+    A year earlier once the sheet has it, else the sheet's first CPI month. Categories without both readings are left out."""
+    series = {c: macro_values(table, c) for c in CPI_BASKET_CATEGORIES}
+    dates = [s.index for s in series.values() if len(s)]
+    if not dates:
+        return pd.DataFrame(columns=["Category", "Change (%)"]), None, False
+    latest, first = max(d[-1] for d in dates), min(d[0] for d in dates)
+    year_ago = latest - pd.DateOffset(months=12)
+    yearly = first <= year_ago
+    base = year_ago if yearly else first
+    rows = [{"Category": CPI_SHORT_NAMES[c], "Change (%)": (s[latest] / s[base] - 1) * 100}
+            for c, s in series.items() if latest in s.index and base in s.index and s[base] and latest > base]
+    return pd.DataFrame(rows, columns=["Category", "Change (%)"]).sort_values("Change (%)", ascending=False).reset_index(drop=True), base, yearly
+
+
+def listed_ten_years(universe: pd.DataFrame, period_labels: list[str]) -> pd.DataFrame:
+    """Per fiscal year, all listed companies except financials added together: Operating margin, Net margin, Capex (% of
+    sales) and Debt (% of fixed assets)."""
+    companies = universe[universe["Macro-economic Sector"] != FINANCIAL_SECTOR]
+    totals, debt = bottom_up_aggregate_table(companies, period_labels), bottom_up_borr_vs_nb(companies, period_labels)
+    return pd.DataFrame({
+        "Operating margin": totals["OPM"], "Net margin": totals["NPM"], "Capex, % of sales": totals["CapexIntensity"],
+        "Debt, % of fixed assets": _safe_divide(debt["Borr"], debt["NB"]) * 100,
+    })
