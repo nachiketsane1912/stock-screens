@@ -526,6 +526,7 @@ def render_industry_map(
     show_trail: pd.Series,
     show_label: pd.Series,
     key: str,
+    faded: pd.Series | None = None,
 ):
     """Industry map (Spec 6): one bubble per group at (growth now, return now),
     area = market cap, colour = life-cycle phase, diamond = cyclical. A thin
@@ -534,7 +535,8 @@ def render_industry_map(
     the axis range are drawn at the edge as an outward triangle. Dashed lines
     at the reference growth and at `return_line` split the four corners.
     Returns Streamlit's selection event (a click selects one group, under the
-    selection name "pick")."""
+    selection name "pick"). Rows where `faded` is True are drawn small and grey, without a label or trail, so the
+    others stand out against the whole field."""
     if frame.empty:
         st.caption("Not enough data")
         return None
@@ -554,7 +556,9 @@ def render_industry_map(
     data["Shape"] = data["Cyclical"].map({True: "Cyclical (diamond)", False: "Not cyclical (circle)"})
     data["Phase Colour"] = data["Phase"].fillna(NO_PHASE_LABEL)
     data["ShowTrail"] = show_trail.reindex(data.index).fillna(False).astype(bool)
-    data["Label"] = show_label.reindex(data.index).fillna(False).astype(bool)
+    data["Faded"] = (faded if faded is not None else pd.Series(False, index=data.index)).reindex(data.index).fillna(False).astype(bool)
+    data["ShowTrail"] &= ~data["Faded"]
+    data["Label"] = show_label.reindex(data.index).fillna(False).astype(bool) & ~data["Faded"]
     data["Growth text"] = [
         f"{_pct(t)} → {_pct(n)} per year ({wt} → {wn})"
         for t, n, wt, wn in zip(
@@ -585,6 +589,8 @@ def render_industry_map(
 
     hover = alt.selection_point(name="hover", on="pointerover", clear="pointerout", fields=["Industry"], empty=False)
     pick = alt.selection_point(name="pick", on="click", fields=["Industry"])
+    background = data[data["Faded"] & data["Edge"].isna()]
+    data = data[~data["Faded"]]
     with_then = data.dropna(subset=["X0", "Y0"])
     in_range = data[data["Edge"].isna()]
     off_range = data[data["Edge"].notna()]
@@ -626,6 +632,9 @@ def render_industry_map(
             .encode(x=then_x, y=then_y)
         )
     size = alt.Size("Market Cap (Cr):Q", scale=alt.Scale(type="sqrt", range=[25, 1400]), legend=None)
+    if not background.empty:
+        layers.append(alt.Chart(background).mark_point(filled=True, opacity=0.75, color="#C9CED6", size=55).encode(
+            x=x, y=y, tooltip=tooltip[:1] + tooltip[4:7]))
     color = alt.Color("Phase Colour:N", scale=_phase_color_scale(), title="Life-cycle phase")
     bubbles = alt.Chart(in_range).mark_point(filled=True, opacity=0.7, stroke="white", strokeWidth=0.8).encode(
         x=x, y=y, size=size, color=color,
@@ -666,7 +675,7 @@ def render_industry_map(
             alt.Chart(labelled).mark_text(dy=-11, fontSize=10, color="#3a3a3a").encode(x=x, y=y, text="Industry:N")
         )
     chart = alt.layer(*layers).properties(height=560)
-    return st.altair_chart(chart, use_container_width=True, on_select="rerun", selection_mode=["pick"], key=key)
+    return st.altair_chart(chart, width="stretch", on_select="rerun", selection_mode=["pick"], key=key)
 
 
 def render_phase_timeline(
@@ -729,7 +738,7 @@ def render_phase_timeline(
     cyclical = base.mark_text(fontSize=9, dx=-14, dy=-5).encode(text="C:N", color=marker_color)
     dots = base.mark_text(fontSize=11, dx=14, dy=-4).encode(text="Dot:N", color=marker_color)
     chart = alt.layer(cells, arrows, cyclical, dots).properties(height=height)
-    return st.altair_chart(chart, use_container_width=True, on_select="rerun", selection_mode=["pick"], key=key)
+    return st.altair_chart(chart, width="stretch", on_select="rerun", selection_mode=["pick"], key=key)
 
 
 SPLIT_DRIVER_COLORS = ["#C2410C", "#1E3A5F", "#3E7CB1"]

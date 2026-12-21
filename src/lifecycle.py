@@ -774,3 +774,52 @@ def resolve_deep_dive_group(current: str | None, groups_by_market_cap: list[str]
     if current in groups_by_market_cap:
         return current
     return groups_by_market_cap[0] if groups_by_market_cap else None
+
+
+# --- Focus: which groups the Industries page draws -------------------------------------------
+
+FOCUS_OPTIONS = ["Worth a look", "Changing", "Your industries", "All"]
+# Stricter at Basic Industry: its groups are narrow and often small, so more of them clear an above-median bar by
+# chance, and a median of five to nine companies is easily carried by one or two of them.
+WORTH_A_LOOK_RULES = {"Basic Industry": {"return_quantile": 0.75, "min_companies": 10}}
+CLEAR_CHANGE_PP = 2.0  # a phase change counts as clear when the new growth is at least this far past the line it crossed
+
+
+def worth_a_look(map_frames: list[pd.DataFrame], ref: float, return_quantile: float = 0.5, min_companies: int = 0) -> list[str]:
+    """Groups growing at least `ref` a year, with a median return at or above the `return_quantile` of their own map's
+    groups (0.5 = the median, the Compounders corner), at least `min_companies` companies, and not slowing. One frame
+    per track (industry_map_frame), since ROCE and ROE are each compared with their own track. Largest market cap
+    first. WORTH_A_LOOK_RULES holds the stricter settings for Basic Industry."""
+    picked = []
+    for frame in map_frames:
+        if frame.empty:
+            continue
+        line = float(frame["Return Now (%)"].quantile(return_quantile))
+        keep = (frame["Growth Now (%)"] >= ref) & (frame["Return Now (%)"] >= line) & (frame["Companies"] >= min_companies)
+        picked.append(frame[keep & (frame["Qualifier"] != "slowing")])
+    if not picked:
+        return []
+    return pd.concat(picked).sort_values("Market Cap (Cr)", ascending=False)["Industry"].tolist()
+
+
+def phase_changes(panel: pd.DataFrame, settings: dict, margin: float = CLEAR_CHANGE_PP) -> pd.DataFrame:
+    """Groups whose phase in the latest year differs from the year before: Industry, From, To, Growth Before (%),
+    Growth Now (%), Clear. Clear means the latest growth is at least `margin` points from every phase line (0, the
+    reference growth and the Emergent line); a change that crosses a line by less is as likely to flip back.
+    Clear changes first, then by name."""
+    columns = ["Industry", "From", "To", "Growth Before (%)", "Growth Now (%)", "Clear"]
+    years = panel.dropna(subset=["Phase"]).sort_values("Year Index")["Year"].unique()
+    if len(years) < 2:
+        return pd.DataFrame(columns=columns)
+    now, before = (panel[panel["Year"] == y].set_index("Industry") for y in years[:2])
+    both = now.index.intersection(before.index)
+    now, before = now.loc[both], before.loc[both]
+    moved = now["Phase"].notna() & before["Phase"].notna() & (now["Phase"] != before["Phase"])
+    lines = [0.0, settings["ref"], settings["ref"] + settings["emergent_margin"]]
+    growth = now["Window Growth (%)"]
+    clear = growth.apply(lambda g: pd.notna(g) and min(abs(g - line) for line in lines) >= margin)
+    out = pd.DataFrame({
+        "From": before["Phase"], "To": now["Phase"], "Growth Before (%)": before["Window Growth (%)"],
+        "Growth Now (%)": growth, "Clear": clear,
+    })[moved].rename_axis("Industry").reset_index()
+    return out.sort_values(["Clear", "Industry"], ascending=[False, True]).reset_index(drop=True)[columns]

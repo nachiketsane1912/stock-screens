@@ -5464,3 +5464,18 @@ def listed_ten_years(universe: pd.DataFrame, period_labels: list[str]) -> pd.Dat
         "Operating margin": totals["OPM"], "Net margin": totals["NPM"], "Capex, % of sales": totals["CapexIntensity"],
         "Debt, % of fixed assets": _safe_divide(debt["Borr"], debt["NB"]) * 100,
     })
+
+
+def holding_groups(holdings: pd.DataFrame, industry_sheet: pd.DataFrame, level: str) -> pd.Series:
+    """Your weight (%) in each group at `level`, largest first. Holdings missing from the Industry sheet are left out."""
+    if holdings.empty or level not in industry_sheet.columns:
+        return pd.Series(dtype=float)
+    groups = industry_sheet.drop_duplicates("Symbol").set_index("Symbol")[level]
+    weights = holdings.drop_duplicates("Symbol").set_index("Symbol")["Weight (%)"]
+    return weights.groupby(weights.index.map(groups)).sum().sort_values(ascending=False)
+
+
+def largest_companies(universe: pd.DataFrame, level: str, groups: list[str], count: int = 3) -> pd.Series:
+    """The `count` largest companies by market cap in each group, as "A, B, C"."""
+    members = universe[universe[level].isin(groups)].sort_values("Market Cap (Cr)", ascending=False)
+    return members.groupby(level)["Symbol"].apply(lambda s: ", ".join(s.astype(str).head(count))).reindex(groups)

@@ -5,7 +5,6 @@ import streamlit as st
 
 from charts import (
     LIFECYCLE_PHASE_COLORS,
-    render_grouped_bar_chart,
     render_heatmap_chart,
     render_industry_map,
     render_phase_timeline,
@@ -14,7 +13,6 @@ from charts import (
 )
 from data_loader import (
     LIFECYCLE_LEVELS,
-    LIFECYCLE_PHASES,
     QUALITY_METRIC_OPTIONS,
     SPREAD_SORT_OPTIONS,
     UNIVERSE_CACHE_FILE,
@@ -31,17 +29,21 @@ from data_loader import (
     industry_metric_spread_summary,
     industry_overview,
     industry_revenue_concentration_trend,
+    holding_groups,
+    largest_companies,
     level_plural,
     load_raw,
     load_universe_cache,
     merge_market_data,
     metric_direction,
+    portfolio_view,
     spread_axis_domain,
     spread_sort_order,
 )
 from layout import section
 from lifecycle import (
     DEFAULT_LIFECYCLE_SETTINGS,
+    FOCUS_OPTIONS,
     TIMELINE_SORT_OPTIONS,
     big_movers,
     evidence_summary,
@@ -55,15 +57,18 @@ from lifecycle import (
     map_axis_domain,
     map_corner_counts,
     map_movement,
+    phase_changes,
     resolve_deep_dive_group,
     scorecard_with_lifecycle,
     timeline_sort_order,
+    WORTH_A_LOOK_RULES,
+    worth_a_look,
 )
 
 VIEWS = ["Compare", "Life cycle", "Deep dive", "Companies"]
 DEEP_DIVE_KEY = "industries_deep_dive_group"  # plain key: the one source of truth for the deep-dive group
 MAP_LABEL_COUNT = 12
-MAP_CROWDED = 60
+MY_MIN_WEIGHT = 1.0  # % of your money: smaller positions are left out of "Your industries"
 
 st.title("Industries")
 
@@ -92,67 +97,25 @@ def cached_lifecycle(_universe, token, level, settings_items, min_companies, lab
     return panel, facts
 
 
-st.caption(
-    "This page treats each industry as the thing being measured: how industries compare on key measures, "
-    "and where each one is in its life cycle. Pick a classification level; every view re-renders at it."
-)
-
 level = st.selectbox("Classification level", LIFECYCLE_LEVELS, index=1, key="industries_level")
 level_name_plural = level_plural(level)
+focus_row = st.container()
 
-# --- Shared "Show" controls: apply to every view -------------------------------------------
-show_sector, show_min, show_rows = st.columns(3)
-if level in ("Basic Industry", "Industry"):
-    parent_sector = group_parent_sector(universe, level)
-    chosen_sectors = show_sector.multiselect(
-        "Sector",
-        sorted(parent_sector.dropna().unique()),
-        default=[],
-        placeholder="All sectors",
-        key="industries_show_sectors",
+with st.expander("Settings"):
+    show_min, show_rows = st.columns(2)
+    min_companies = int(
+        show_min.number_input(
+            "Minimum companies", min_value=3, max_value=20, value=5, step=1, key="industries_show_min_companies"
+        )
     )
-else:
-    parent_sector = pd.Series(dtype="object")
-    chosen_sectors = []
-min_companies = int(
-    show_min.number_input(
-        "Minimum companies", min_value=3, max_value=20, value=5, step=1, key="industries_show_min_companies"
+    ROW_OPTIONS = ["All", 10, 20, 30, 40, 50, 60, 80, 100]
+    rows_choice = show_rows.selectbox(
+        "Rows", ROW_OPTIONS, index=0, key=f"industries_show_rows_{level}",
+        help="Caps the rows in the heatmap, timeline and spread. When limited, the best half and the worst half of the "
+        "sorted list are drawn.",
     )
-)
-ROW_OPTIONS = ["All", 10, 20, 30, 40, 50, 60, 80, 100]
-rows_choice = show_rows.selectbox(
-    "Rows",
-    ROW_OPTIONS,
-    index=ROW_OPTIONS.index(40) if level == "Basic Industry" else 0,
-    key=f"industries_show_rows_{level}",
-    help="When limited, the best half and the worst half of the sorted list are drawn.",
-)
-row_limit = None if rows_choice == "All" else int(rows_choice)
-
-group_sizes = universe.groupby(level)["Symbol"].nunique()
-eligible_groups = list(group_sizes[group_sizes >= min_companies].index)
-if chosen_sectors:
-    visible_groups = set(parent_sector[parent_sector.isin(chosen_sectors)].index)
-    eligible_groups = [g for g in eligible_groups if g in visible_groups]
-else:
-    visible_groups = None
-eligible_count = len(eligible_groups)
-shown_count = eligible_count if row_limit is None else min(row_limit, eligible_count)
-sector_note = f" (sector filter: {', '.join(chosen_sectors)})" if chosen_sectors else ""
-st.caption(
-    f"Showing {shown_count} of {eligible_count} {level_name_plural} with at least {min_companies} companies"
-    f"{sector_note}."
-)
-
-
-def _visible(order: list[str]) -> list[str]:
-    """Apply the Sector filter to an already-sorted group list (sorting and
-    ranking happen on every eligible group first)."""
-    return order if visible_groups is None else [g for g in order if g in visible_groups]
-
-
-# --- Life-cycle settings ---------------------------------------------------------------------
-with st.expander("Life-cycle settings"):
+    row_limit = None if rows_choice == "All" else int(rows_choice)
+    st.markdown("**Life cycle**")
     lc1, lc2, lc3, lc4 = st.columns(4)
     ref_growth = lc1.slider(
         "Reference growth (% a year)", 5.0, 15.0,
@@ -195,6 +158,76 @@ overview = industry_overview(universe, min_companies=min_companies, group_col=le
 )
 groups_by_mcap = overview["Industry"].tolist()
 
+
+@st.cache_data(show_spinner=False)
+def cached_map(_universe, _facts, token, level, settings_items, min_companies, labels, track):
+    """industry_map_frame for one track, shared by the focus lists and the map."""
+    return industry_map_frame(_universe, level, dict(settings_items), min_companies, track, list(labels), facts=_facts)
+
+
+# --- Focus: which groups every view draws ---------------------------------------------------
+group_sizes = universe.groupby(level)["Symbol"].nunique()
+eligible = set(group_sizes[group_sizes >= min_companies].index)
+map_frames = {
+    track: cached_map(universe, facts, cache_token, level, settings_items, min_companies, labels_key, track)
+    for track in ("non_financial", "financial")
+}
+holdings = portfolio_view(sheets) if "Portfolio" in sheets and not sheets["Portfolio"].empty else pd.DataFrame()
+my_weights = holding_groups(holdings, sheets["Industry"], level)
+my_weights = my_weights[my_weights.index.isin(eligible)]
+small_weights = my_weights[my_weights < MY_MIN_WEIGHT]
+my_weights = my_weights[my_weights >= MY_MIN_WEIGHT]
+changes = phase_changes(panel, lc_settings)
+changes = changes[changes["Industry"].isin(eligible)]
+worth_rule = WORTH_A_LOOK_RULES.get(level, {})
+focus_lists = {
+    "Worth a look": [g for g in worth_a_look([frame for frame, _ in map_frames.values()], ref_growth, **worth_rule) if g in eligible],
+    "Changing": changes.loc[changes["Clear"], "Industry"].tolist(),
+    "Your industries": my_weights.index.tolist(),
+    "All": [g for g in groups_by_mcap if g in eligible],
+}
+borderline = changes.loc[~changes["Clear"], "Industry"].tolist()
+FOCUS_NOTES = {
+    "Worth a look": f"Growing at least {ref_growth:.0f}% a year, "
+    + (f"with a median return in the top quarter of {level_name_plural} and at least {worth_rule['min_companies']} companies, "
+       if worth_rule else f"with a median return above most {level_name_plural}, ")
+    + "and not slowing. Financials are judged on ROE against other financials.",
+    "Changing": f"Moved into a new life-cycle phase in {latest_year}, clearly past the line. "
+    + (f"{len(borderline)} more crossed a line by under {2:.0f} points and may flip back: they're listed in Life cycle." if borderline else ""),
+    "Your industries": f"Where at least {MY_MIN_WEIGHT:.0f}% of your money is, largest first"
+    + (f"; {len(small_weights)} more hold {small_weights.sum():.1f}% between them." if len(small_weights) else "."),
+    "All": f"Every {level.lower()} with at least {min_companies} companies.",
+}
+
+with focus_row:
+    focus_col, sector_col = st.columns([3, 2], vertical_alignment="bottom")
+    focus = focus_col.segmented_control(
+        "Show", FOCUS_OPTIONS, default="Worth a look", required=True, key="industries_focus",
+        format_func=lambda option: f"{option} · {len(focus_lists[option])}",
+    )
+    if level in ("Basic Industry", "Industry"):
+        parent_sector = group_parent_sector(universe, level)
+        chosen_sectors = sector_col.multiselect(
+            "Sector", sorted(parent_sector.dropna().unique()), default=[], placeholder="All sectors",
+            key="industries_show_sectors",
+        )
+    else:
+        parent_sector, chosen_sectors = pd.Series(dtype="object"), []
+    st.caption(FOCUS_NOTES[focus])
+
+eligible_groups = [g for g in focus_lists["All"]]
+visible_groups = None if focus == "All" else set(focus_lists[focus])
+if chosen_sectors:
+    in_sectors = set(parent_sector[parent_sector.isin(chosen_sectors)].index)
+    visible_groups = in_sectors if visible_groups is None else visible_groups & in_sectors
+shown_groups = [g for g in eligible_groups if visible_groups is None or g in visible_groups]
+
+
+def _visible(order: list[str]) -> list[str]:
+    """Apply the focus and Sector filter to an already-sorted group list (sorting and ranking happen on every
+    eligible group first)."""
+    return order if visible_groups is None else [g for g in order if g in visible_groups]
+
 # --- Deep-dive selection: one plain session key, set by the selectbox, a map
 # click or a timeline click; falls back to the largest group at a new level.
 deep_dive_group = resolve_deep_dive_group(st.session_state.get(DEEP_DIVE_KEY), groups_by_mcap)
@@ -228,49 +261,93 @@ view = st.segmented_control("View", VIEWS, default="Compare", key="industries_vi
 
 
 # ================================================================================ Compare
+def _pct_text(value) -> str:
+    return "—" if pd.isna(value) else f"{value:.1f}%"
+
+
+def render_focus_table() -> None:
+    """The groups in focus, with what put them there: a short list to read before the charts."""
+    if focus == "All":
+        return
+    if not shown_groups:
+        empty = {"Your industries": "None of your holdings is in a group with enough companies at this level."
+                 if not holdings.empty else "Your `Portfolio` sheet is empty."}
+        st.info(empty.get(focus, f"No {level_name_plural} match right now."))
+        return
+    frames = []
+    for track, (frame, _) in map_frames.items():
+        frames.append(frame.assign(Measure="ROE" if track == "financial" else "ROCE"))
+    facts_by_group = pd.concat(frames).drop_duplicates("Industry").set_index("Industry").reindex(shown_groups)
+    table = pd.DataFrame({
+        level: shown_groups,
+        "Phase": facts_by_group["Phase Label"].fillna("—").to_numpy(),
+        "Growth": facts_by_group["Growth Now (%)"].to_numpy(),
+        "Return": [f"{_pct_text(v)} {m}" if pd.notna(v) else "—" for v, m in zip(facts_by_group["Return Now (%)"], facts_by_group["Measure"].fillna(""))],
+        "Companies": facts_by_group["Companies"].to_numpy(),
+        "Largest companies": largest_companies(universe, level, shown_groups).fillna("").to_numpy(),
+    })
+    count = len(shown_groups)
+    if focus == "Changing":
+        moved = changes.set_index("Industry").reindex(shown_groups)
+        table.insert(1, "Change", [f"{f} → {t}" for f, t in zip(moved["From"], moved["To"])])
+        table.insert(2, "Growth before", moved["Growth Before (%)"].to_numpy())
+        table = table.drop(columns="Phase")
+        title = f"{count} {level_name_plural if count > 1 else level.lower()} moved clearly into a new phase in {latest_year}"
+    elif focus == "Your industries":
+        table.insert(1, "Your weight", my_weights.reindex(shown_groups).to_numpy())
+        title = f"Your money is in {count} {level_name_plural if count > 1 else level.lower()}"
+    else:
+        title = f"{count} {level_name_plural if count > 1 else level.lower()} are growing fast and earning well"
+    st.subheader(title)
+    percent = st.column_config.NumberColumn(format="%.1f%%")
+    st.dataframe(
+        table, width="stretch", hide_index=True, height="content",
+        column_config={
+            "Growth": st.column_config.NumberColumn("Growth a year", format="%.1f%%", help="Like-for-like revenue growth over the growth window."),
+            "Growth before": st.column_config.NumberColumn("Growth a year earlier", format="%.1f%%"),
+            "Return": st.column_config.TextColumn("Median return", help="Median ROCE, or ROE for financials, in the latest year."),
+            "Your weight": percent,
+        },
+    )
+
+
 def render_compare_view() -> None:
     _deep_dive_note()
-    st.subheader("Industry map")
+    render_focus_table()
+    section("Industry map")
 
-    c1, c2, c3, c4, c5 = st.columns([1.3, 1.3, 2, 0.8, 1])
+    c1, c2, c3 = st.columns([1.3, 1.3, 1])
     track_label = c1.radio(
-        "Track", ["Non-financial (ROCE)", "Financial (ROE)"], key="industries_map_track"
+        "Track", ["Non-financial (ROCE)", "Financial (ROE)"], key="industries_map_track", horizontal=True
     )
     track = "financial" if track_label.startswith("Financial") else "non_financial"
     return_label = "ROE" if track == "financial" else "ROCE"
-    trails_mode = c2.radio("Trails", ["Big movers", "All", "Selected", "None"], key="industries_map_trails")
+    trails_mode = c2.radio("Trails", ["None", "Big movers", "All"], key="industries_map_trails", horizontal=True)
+    full_range = c3.checkbox("Show full range", value=False, key="industries_map_full_range")
 
-    map_frame, excluded = industry_map_frame(
-        universe, level, lc_settings, min_companies, track, period_labels, facts=facts
-    )
-    selected = c3.multiselect(
-        "Selected", sorted(map_frame["Industry"]), key="industries_map_selected",
-        help="Selected groups always get a label, and a trail when Trails is set to Selected.",
-    )
-    show_labels = c4.checkbox("Labels", value=True, key="industries_map_labels")
-    full_range = c5.checkbox("Show full range", value=False, key="industries_map_full_range")
-
+    map_frame, excluded = map_frames[track]
     window_text = map_frame["Window Years"].mode().iloc[0] if not map_frame.empty else ""
     st.caption(
         f"Each bubble is {'an' if level.lower()[0] in 'aeiou' else 'a'} {level.lower()}. Across: like-for-like revenue growth per year over {window_text}. "
         f"Up: median {return_label}. Size: market cap. Colour: life-cycle phase; diamonds are cyclical industries. "
-        "Lines show where each one was one window earlier (○—● : one window ago → now); hover a bubble to see "
+        + ("Grey dots are the rest, for context; the axes fit the ones in focus. " if visible_groups is not None else "")
+        + "Lines show where each one was one window earlier (○—● : one window ago → now); hover a bubble to see "
         "its own line, and click one to set the deep-dive group."
     )
     if map_frame.empty:
         st.caption("Not enough data")
         return
 
-    # The return line is computed over every group in the track, before the
-    # Sector filter, so filtering never moves it.
+    # The return line and the axes use every group in the track, so the focus never moves them.
     return_line = float(map_frame["Return Now (%)"].median())
-    plotted = map_frame if visible_groups is None else map_frame[map_frame["Industry"].isin(visible_groups)]
-    plotted = plotted.reset_index(drop=True)
-    if plotted.empty:
-        st.caption("No groups match the sector filter.")
-        return
-    x_values = pd.concat([plotted["Growth Now (%)"], plotted["Growth Then (%)"]])
-    y_values = pd.concat([plotted["Return Now (%)"], plotted["Return Then (%)"]])
+    plotted = map_frame.reset_index(drop=True)
+    focused = plotted["Industry"].isin(visible_groups) if visible_groups is not None else pd.Series(True, index=plotted.index)
+    if not focused.any():
+        st.caption(f"None of the {level_name_plural} in focus are on this track.")
+    # Axes fit the groups in focus (now only, so a long trail can't stretch them); grey groups outside are left out.
+    framed = plotted[focused] if focused.any() and visible_groups is not None else plotted
+    x_values = framed["Growth Now (%)"] if visible_groups is not None else pd.concat([plotted["Growth Now (%)"], plotted["Growth Then (%)"]])
+    y_values = framed["Return Now (%)"] if visible_groups is not None else pd.concat([plotted["Return Now (%)"], plotted["Return Then (%)"]])
     x_domain = map_axis_domain(x_values, include=(0.0, ref_growth), full_range=full_range)
     y_domain = map_axis_domain(y_values, include=(0.0,), full_range=full_range)
 
@@ -278,43 +355,36 @@ def render_compare_view() -> None:
         trails = big_movers(plotted)
     elif trails_mode == "All":
         trails = pd.Series(True, index=plotted.index)
-    elif trails_mode == "Selected":
-        trails = plotted["Industry"].isin(selected)
     else:
         trails = pd.Series(False, index=plotted.index)
-    if show_labels:
-        largest = set(plotted.nlargest(MAP_LABEL_COUNT, "Market Cap (Cr)")["Industry"])
-        labels = plotted["Industry"].isin(largest | set(selected))
-    else:
-        labels = pd.Series(False, index=plotted.index)
+    in_focus = plotted[focused]
+    labels = focused if focused.sum() <= 12 else plotted["Industry"].isin(in_focus.nlargest(MAP_LABEL_COUNT, "Market Cap (Cr)")["Industry"])
 
     event = render_industry_map(
         plotted, x_domain, y_domain, ref_growth, return_line, level_name_plural, return_label, trails, labels,
-        key=f"industries_map_{level}_{track}",
+        key=f"industries_map_{level}_{track}", faded=~focused,
     )
     _apply_pick(event, "industries_last_map_pick")
 
     notes = []
-    moved = plotted.assign(Movement=map_movement(plotted)).dropna(subset=["Movement"])
-    if not moved.empty:
+    moved = in_focus.assign(Movement=map_movement(in_focus)).dropna(subset=["Movement"])
+    if len(moved) > 1:
         best, worst = moved.loc[moved["Movement"].idxmax()], moved.loc[moved["Movement"].idxmin()]
         notes.append(
             f"Moved furthest towards Compounders: **{best['Industry']}**. Furthest away: **{worst['Industry']}**."
         )
     counts = map_corner_counts(plotted, ref_growth, return_line)
-    notes.append(" · ".join(f"{name}: {count}" for name, count in counts.items()) + ".")
+    notes.append("All " + level_name_plural + ": " + " · ".join(f"{name} {count}" for name, count in counts.items()) + ".")
     if excluded:
         notes.append(f"{excluded} {level_name_plural} left out: too few companies with data.")
-    if plotted["COVID Window"].any():
+    if in_focus["COVID Window"].any():
         notes.append("The earlier window includes FY21 (COVID), so 'then' growth is distorted for some groups.")
-    if len(plotted) > MAP_CROWDED:
-        notes.append("Many bubbles: labels may overlap. Use the Sector filter to narrow the map.")
     st.caption(" ".join(notes))
 
     with st.expander("Map data"):
         st.dataframe(
-            plotted.drop(columns=["Phase", "Qualifier"]),
-            use_container_width=True,
+            in_focus.drop(columns=["Phase", "Qualifier"]),
+            width="stretch",
             hide_index=True,
             column_config={
                 "Market Cap (Cr)": st.column_config.NumberColumn(format="%,.0f"),
@@ -328,8 +398,8 @@ def render_compare_view() -> None:
 
     section("Industry heatmap")
     st.caption(
-        f"Median of each metric for every {level.lower()} with at least {min_companies} companies. Colour shows "
-        f"how each {level.lower()} ranks against the others on that metric: green is better, red is worse, grey "
+        f"Median of each metric for the {level_name_plural} in focus. Colour shows "
+        f"how each {level.lower()} ranks against all {level_name_plural} on that metric: green is better, red is worse, grey "
         "is middle. Ranks are flipped for metrics where lower is better (debt). Financial-sector groups show n/a "
         "for the two debt columns, which don't apply to lenders."
     )
@@ -365,7 +435,7 @@ def render_compare_view() -> None:
             scorecard = scorecard[scorecard["Industry"].isin(visible_groups)]
         st.dataframe(
             scorecard,
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             column_config={
                 "Market Cap (Cr)": st.column_config.NumberColumn(format="%,.0f"),
@@ -383,12 +453,40 @@ def render_compare_view() -> None:
 # ============================================================================= Life cycle
 def render_life_cycle_view() -> None:
     _deep_dive_note()
-    st.subheader("Life-cycle timeline")
+    moved = changes if not chosen_sectors else changes[changes["Industry"].isin(visible_groups or set())]
+    clear, close = moved[moved["Clear"]], moved[~moved["Clear"]]
+    if clear.empty:
+        st.subheader(f"No {level.lower()} moved clearly into a new phase in {latest_year}")
+    else:
+        st.subheader(
+            f"{len(clear)} {level_name_plural if len(clear) != 1 else level.lower()} moved clearly into a new phase in {latest_year}"
+        )
+    if not moved.empty:
+        if not clear.empty:
+            st.dataframe(
+                pd.DataFrame({
+                    level: clear["Industry"], "Change": [f"{f} → {t}" for f, t in zip(clear["From"], clear["To"])],
+                    "Growth a year earlier": clear["Growth Before (%)"], "Growth now": clear["Growth Now (%)"],
+                }),
+                width="stretch", hide_index=True, height="content",
+                column_config={
+                    "Growth a year earlier": st.column_config.NumberColumn(format="%.1f%%"),
+                    "Growth now": st.column_config.NumberColumn(format="%.1f%%"),
+                },
+            )
+        if not close.empty:
+            st.caption(
+                f"{len(close)} more crossed a line by under 2 points, so they may flip back: "
+                + "; ".join(f"{g} ({f} → {t}, {v:.1f}%)" for g, f, t, v in zip(close["Industry"], close["From"], close["To"], close["Growth Now (%)"]))
+                + f". The lines are 0%, {ref_growth:.0f}% and {ref_growth + emergent_margin:.0f}% growth a year."
+            )
+
+    section("Life-cycle timeline")
     years = [y for y in reversed(period_labels) if panel.loc[panel["Year"] == y, "Phase"].notna().any()]
     w = int(window)
     st.caption(
-        f"Each row is a {level.lower()}; each column is a fiscal year, classified from like-for-like revenue growth "
-        f"over the {w}-year window ending that year (5 years for cyclical industries). Amber = Emergent, green = "
+        f"Each row is {'an' if level.lower()[0] in 'aeiou' else 'a'} {level.lower()} in focus; each column is a fiscal year, classified from like-for-like revenue "
+        f"growth over the {w}-year window ending that year (5 years for cyclical industries). Amber = Emergent, green = "
         "Growth, blue = Mature, red = Decline, grey = not enough data. A small \"c\" marks a cyclical industry and "
         "a dot means the window includes FY21 (COVID). The latest column shows ↗ speeding up / ↘ slowing. Click a "
         "cell to set the deep-dive group."
@@ -396,35 +494,33 @@ def render_life_cycle_view() -> None:
     sort_by = st.selectbox("Sort by", TIMELINE_SORT_OPTIONS, key="industries_timeline_sort")
     timeline_facts = facts[facts["Industry"].isin(eligible_groups)]
     market_caps = overview.set_index("Industry")["Market Cap (Cr)"]
-    order = timeline_sort_order(timeline_facts, sort_by, market_caps)
-    draw, gap = display_order_with_gap(order, row_limit)
-    cyclical = facts.set_index("Industry")["Cyclical"]
-    row_labels = {g: f"{g} · cyclical" if cyclical.get(g, False) else g for g in order}
-    if gap:
-        row_labels[gap] = gap
-    timeline_panel = panel.merge(facts[["Industry", "Dominance"]], on="Industry", how="left")
-    event = render_phase_timeline(
-        timeline_panel, draw, row_labels, years, level, latest_year, key=f"industries_timeline_{level}"
-    )
-    _apply_pick(event, "industries_last_timeline_pick")
+    order = _visible(timeline_sort_order(timeline_facts, sort_by, market_caps))
+    if not order:
+        st.caption(f"No {level_name_plural} in focus.")
+    else:
+        draw, gap = display_order_with_gap(order, row_limit)
+        cyclical = facts.set_index("Industry")["Cyclical"]
+        row_labels = {g: f"{g} · cyclical" if cyclical.get(g, False) else g for g in order}
+        if gap:
+            row_labels[gap] = gap
+        timeline_panel = panel.merge(facts[["Industry", "Dominance"]], on="Industry", how="left")
+        event = render_phase_timeline(
+            timeline_panel, draw, row_labels, years, level, latest_year, key=f"industries_timeline_{level}"
+        )
+        _apply_pick(event, "industries_last_timeline_pick")
 
-    section("Life-cycle summary")
-    st.caption(
-        "How many groups at each classification level are currently in each phase, all 4 levels at once. A group "
-        f"with fewer than {min_companies} companies, or with no phase in the latest year, is counted under \"Not "
-        "Classified\". \"Cyclical\" counts the classified groups that are cyclical."
-    )
-    panels = {
-        lvl: cached_lifecycle(universe, cache_token, lvl, settings_items, min_companies, labels_key)[0]
-        for lvl in LIFECYCLE_LEVELS
-    }
-    summary = industry_lifecycle_summary(universe, lc_settings, min_companies, period_labels, panels=panels)
-    st.dataframe(summary, use_container_width=True)
-    render_grouped_bar_chart(
-        summary[LIFECYCLE_PHASES],
-        color_domain=list(LIFECYCLE_PHASE_COLORS.keys()),
-        color_range=list(LIFECYCLE_PHASE_COLORS.values()),
-    )
+    with st.expander("Phases at every classification level"):
+        st.caption(
+            "How many groups at each level are in each phase now. A group with fewer than "
+            f"{min_companies} companies, or with no phase in the latest year, is counted under \"Not Classified\". "
+            "\"Cyclical\" counts the classified groups that are cyclical."
+        )
+        panels = {
+            lvl: cached_lifecycle(universe, cache_token, lvl, settings_items, min_companies, labels_key)[0]
+            for lvl in LIFECYCLE_LEVELS
+        }
+        summary = industry_lifecycle_summary(universe, lc_settings, min_companies, period_labels, panels=panels)
+        st.dataframe(summary, width="stretch")
 
 
 # ============================================================================== Deep dive
@@ -506,7 +602,7 @@ def render_deep_dive_view() -> None:
 
     render_trend_chart(lifecycle[["LFL Revenue Index"]], x_field="Year", x_type="N")
     timeline = lifecycle[["Phase"]].T.fillna("—")
-    st.dataframe(timeline.style.map(_phase_cell_style), use_container_width=True)
+    st.dataframe(timeline.style.map(_phase_cell_style), width="stretch")
 
     points = industry_lifecycle_points(lifecycle)
     p1, p2, p3 = st.columns(3)
@@ -529,7 +625,7 @@ def render_deep_dive_view() -> None:
         "": evidence["Direction"],
         "Reading": evidence["Reading"],
     })
-    st.dataframe(evidence_display, use_container_width=True, hide_index=True)
+    st.dataframe(evidence_display, width="stretch", hide_index=True)
     st.caption(
         f"{evidence_summary(evidence)} \"Then\" is one growth window before the latest year. These signals are "
         "shown as evidence only; the phase is decided by growth alone. (Dividend payout would be a useful sixth "
@@ -564,7 +660,7 @@ def render_deep_dive_view() -> None:
     ].sort_values("Market Cap (Cr)", ascending=False)
     st.dataframe(
         roster,
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         column_config={
             "ROCE Y1 (%)": st.column_config.NumberColumn(format="%.2f%%"),
@@ -656,7 +752,7 @@ def render_companies_view() -> None:
     else:
         st.dataframe(
             industry_share_summary,
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             column_config={
                 "Current Share (%)": st.column_config.NumberColumn(format="%.2f%%"),
@@ -696,7 +792,7 @@ def render_companies_view() -> None:
     st.caption(f"{len(leaderboard)} of {len(share_summary)} companies")
     st.dataframe(
         leaderboard,
-        use_container_width=True,
+        width="stretch",
         hide_index=True,
         column_config={
             "Current Share (%)": st.column_config.NumberColumn(format="%.2f%%"),
