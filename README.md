@@ -5,7 +5,7 @@ A Streamlit app for exploring the fundamentals of a universe of stocks (quarterl
 ## Features
 
 - **Data Explorer** — search companies by symbol or industry, then drill into one company's quarterly financials, annual income statement, and balance sheet, plus derived metrics: OP, OPM, PBIT, PBT, NPM, EPS, TTM figures, CAGR (1/3/5/10 years and 1/3/5/10 quarters), SSGR, capex/debt/equity ratios, and ROCE. A **Trends** section charts Revenue/OP, margins, returns (ROE/ROCE), EPS, and leverage over the last 10 fiscal years. Return ratios are bounded to −100%…200%; a negative capital base is shown as the bound, not a misleading negative figure.
-- **Screens** — run the same metrics across the entire universe of companies:
+- **Screens** — run the same metrics across the entire universe of companies. The page opens on an **Overview** tab: a card for each main screen (Magic Formula, Vijay Malik, CCP, Underestimated) with what joined or left its list since the last snapshot and its best names, the companies that pass three or more screens, and a quick check of any one company. The main screens follow as tabs, and the rest sit under **More screens**:
   - **SSGR** — Self-Sustainable Growth Rate vs. 10-year revenue CAGR (did the company grow organically, without needing external capital?).
   - **Moats** — 7 quality screens (Operating Margin, Net Margin, Interest/Operating Profit, Capex/Revenue, Capex/Net Income, Liabilities/Equity, ROE), each checked for consistency over the last 10 fiscal years, with a combined 0–7 score and ranking.
   - **Nalanda's F** — 4 ROCE-based filters (ROCE and ROCE excluding excess cash and investments, each checked as a 10-year median and as an every-year-of-10 bar), against a manual threshold.

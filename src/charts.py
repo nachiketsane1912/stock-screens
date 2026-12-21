@@ -1055,3 +1055,20 @@ def render_rate_history(lines, unit="%", steps=()):
     layers.append(alt.Chart(ends).mark_text(align="left", dx=8, fontSize=14, fontWeight="bold").encode(
         x=x, y=alt.Y("Spot:Q", scale=alt.Scale(domain=[low - gap, high + gap], zero=False, nice=False)), text="Label:N", color=color))
     st.altair_chart(alt.layer(*layers).properties(height=300, padding={"right": 10}).configure_view(strokeWidth=0), width="stretch")
+
+
+def render_screen_agreement(agreement: pd.DataFrame, screens: list[str], held: set[str] | None = None) -> None:
+    """A dot for every screen each company passes: one row per company (most screens first), one column per screen,
+    the count at the right. Companies you hold are marked "· held". From history.screen_agreement()."""
+    held = held or set()
+    rows = [f"{s} · held" if s in held else s for s in agreement.index]
+    long = agreement[screens].set_axis(rows).rename_axis("Company").reset_index().melt(id_vars="Company", var_name="Screen", value_name="Passes")
+    y = alt.Y("Company:N", sort=rows, title=None, axis=alt.Axis(labelFontSize=13, labelLimit=220, ticks=False, domain=False))
+    x = alt.X("Screen:N", sort=screens, title=None, axis=alt.Axis(orient="top", labelAngle=0, labelFontSize=12, ticks=False, domain=False, labelLimit=110))
+    grid = alt.Chart(long).mark_point(size=60, color="#D5D8E0", filled=False).encode(x=x, y=y)
+    dots = alt.Chart(long[long["Passes"]]).mark_circle(size=230, color="#1E3A5F", opacity=1).encode(x=x, y=y, tooltip=["Company", "Screen"])
+    counts = pd.DataFrame({"Company": rows, "Screen": "Screens", "Text": agreement["Screens"].astype(int).astype(str).to_numpy()})
+    total = alt.Chart(counts).mark_text(fontSize=14, fontWeight="bold", color="#1E3A5F").encode(
+        x=alt.X("Screen:N", sort=screens + ["Screens"]), y=y, text="Text:N")
+    chart = alt.layer(grid, dots, total).resolve_scale(x="shared").properties(height=34 * len(rows) + 40)
+    st.altair_chart(chart.configure_view(strokeWidth=0), width="stretch")

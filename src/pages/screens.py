@@ -4,7 +4,7 @@ from datetime import date, datetime
 import pandas as pd
 import streamlit as st
 
-from charts import render_histogram_chart, render_scatter_chart
+from charts import render_histogram_chart, render_scatter_chart, render_screen_agreement
 from layout import section
 from data_loader import (
     D1_MODES,
@@ -57,14 +57,23 @@ from data_loader import (
     vijay_malik_pro_passes,
 )
 from history import (
+    MAIN_SCREENS,
+    OVERVIEW_SCREENS,
     STALE_AFTER_DAYS,
+    baseline_snapshot,
     build_screen_snapshot,
     list_snapshots,
+    load_snapshot,
+    screen_agreement,
+    screen_verdicts,
+    top_names,
+    verdict_changes,
     save_screen_snapshot,
     snapshot_exists,
     snapshot_pass_counts,
     snapshot_problem,
 )
+from data_loader import RAW_FILE
 from overrides import resolve_nalanda_funnel_settings, resolve_overrides
 from tables import STATUS_GOOD, STATUS_MUTED, style_diverging, style_tri_state, tri_state_column_config
 
@@ -158,8 +167,6 @@ def render_snapshot_controls(universe: pd.DataFrame) -> None:
         st.info("No screen snapshot this month. Save one so the Track Record page has data.")
 
 
-render_snapshot_controls(universe)
-
 
 def search_and_filter(df: pd.DataFrame, passes_col: str, key: str) -> pd.DataFrame:
     search = st.text_input("Search by symbol or industry", key=f"{key}_search")
@@ -182,6 +189,131 @@ def drill_through(event, df: pd.DataFrame) -> None:
     if event.selection.rows:
         st.session_state["jump_to_symbol"] = df.iloc[event.selection.rows[0]]["Symbol"]
         st.switch_page("src/pages/data_explorer.py")
+
+
+# ================================================================================ Overview
+TOP_LABELS = {"Magic Formula": "Top ranked", "Vijay Malik": "Highest Pro score", "CCP": "Largest", "Underestimated": "Cheapest"}
+
+
+@st.cache_data(show_spinner=False)
+def cached_verdicts(_universe, _overrides, tokens):
+    """Today's snapshot frame and its screen_verdicts, rebuilt only when the cache, the workbook or a threshold changes."""
+    frame, _ = build_screen_snapshot(_universe, _overrides)
+    return frame, screen_verdicts(frame)
+
+
+@st.cache_data(show_spinner=False)
+def cached_baseline(day):
+    frame, _ = load_snapshot(day)
+    return screen_verdicts(frame)
+
+
+def _names(symbols, limit=4) -> str:
+    shown = ", ".join(symbols[:limit])
+    return shown + (f" and {len(symbols) - limit} more" if len(symbols) > limit else "")
+
+
+def render_overview(universe: pd.DataFrame, sheets: dict) -> None:
+    """The four main screens at a glance, what changed since the last snapshot, the companies several screens
+    agree on, and one company checked against every screen."""
+    overrides = resolve_overrides(st.session_state, include_underestimated=True)
+    tokens = (
+        os.path.getmtime(UNIVERSE_CACHE_FILE) if os.path.exists(UNIVERSE_CACHE_FILE) else 0.0,
+        os.path.getmtime(RAW_FILE) if os.path.exists(RAW_FILE) else 0.0,
+        repr(sorted(overrides.items(), key=lambda item: item[0])),
+    )
+    frame, verdicts = cached_verdicts(universe, overrides, tokens)
+    base_day = baseline_snapshot()
+    before = cached_baseline(base_day) if base_day else None
+    changes = verdict_changes(verdicts, before)
+    held = set(portfolio_view(sheets)["Symbol"].astype(str)) if "Portfolio" in sheets and not sheets["Portfolio"].empty else set()
+
+    st.subheader("Your main screens")
+    st.caption(
+        f"Changes are against the snapshot of {base_day:%d %b %Y}, the latest saved before today." if base_day
+        else "Save a snapshot (at the bottom of this tab) to see what changes on each list."
+    )
+    for column, screen in zip(st.columns(4, gap="medium"), MAIN_SCREENS):
+        change = changes.loc[screen]
+        with column, st.container(border=True):
+            st.markdown(f"**{screen}**")
+            st.markdown(f"<span style='font-size: 2rem; line-height: 1.1'>{change['On list']}</span> on the list", unsafe_allow_html=True)
+            if change["New"] is None:
+                st.caption("No earlier snapshot")
+            elif not change["New"] and not change["Gone"]:
+                st.caption(f"No change since {base_day:%d %b}")
+            else:
+                if change["New"]:
+                    st.markdown(f":green[**+{len(change['New'])}**] {_names(change['New'])}")
+                if change["Gone"]:
+                    st.markdown(f":orange[**−{len(change['Gone'])}**] {_names(change['Gone'])}")
+            best = top_names(frame, verdicts, screen)
+            st.caption(f"{TOP_LABELS[screen]}: " + (", ".join(f"**{b}**" if b in held else b for b in best) or "none"))
+    st.caption("Names in bold are ones you hold. Open a screen's tab for its full ranking.")
+
+    others = [s for s in OVERVIEW_SCREENS if s not in MAIN_SCREENS]
+    moved = changes.loc[others]
+    if base_day is not None:
+        moved = moved[[bool(n) or bool(g) for n, g in zip(moved["New"], moved["Gone"])]]
+        if not moved.empty:
+            st.markdown("**Other screens that changed**")
+            st.dataframe(
+                pd.DataFrame({
+                    "Screen": moved.index, "On list": moved["On list"].to_numpy(),
+                    "New": [_names(n, 6) for n in moved["New"]], "Gone": [_names(g, 6) for g in moved["Gone"]],
+                }),
+                width="stretch", hide_index=True, height="content",
+                column_config={"Screen": st.column_config.TextColumn(width=140), "On list": st.column_config.NumberColumn(width=80)},
+            )
+
+    agreement = screen_agreement(verdicts, frame, at_least=2)
+    strong = agreement[agreement["Screens"] >= 3]
+    section(
+        f"{len(strong)} {'company passes' if len(strong) == 1 else 'companies pass'} three or more screens" if len(strong)
+        else "No company passes three or more screens"
+    )
+    st.caption(
+        "One verdict per screen, for the nine selective ones: " + ", ".join(OVERVIEW_SCREENS)
+        + ". Moats counts at a score of 5 of 7, Vijay Malik Pro at 8 of 9. SSGR, Relative Valuation and Market "
+        "Share each pass hundreds of companies, so they're left out."
+    )
+    shown = strong if len(strong) >= 5 else agreement.head(max(len(strong), 12))
+    if not shown.empty:
+        render_screen_agreement(shown, list(OVERVIEW_SCREENS), held)
+    pairs = agreement[agreement["Screens"] == 2]
+    if len(pairs):
+        with st.expander(f"{len(pairs)} more pass two screens"):
+            st.dataframe(
+                pd.DataFrame({
+                    "Symbol": pairs.index,
+                    "Screens": [" + ".join(c for c in OVERVIEW_SCREENS if row[c]) for _, row in pairs.iterrows()],
+                    "You hold": [s in held for s in pairs.index],
+                    "Market Cap (Cr)": pairs["Market Cap (Cr)"].to_numpy(),
+                }),
+                width="stretch", hide_index=True,
+                column_config={"Market Cap (Cr)": st.column_config.NumberColumn(format="%,.0f")},
+            )
+
+    section("Check one company")
+    symbol = st.selectbox("Company", sorted(verdicts.index), index=None, placeholder="Type a symbol", key="overview_company",
+                          label_visibility="collapsed")
+    if symbol:
+        row = verdicts.loc[symbol]
+        passed = [s for s in OVERVIEW_SCREENS if row[s]]
+        st.markdown(
+            "  ".join(f":blue-background[✓ {s}]" if row[s] else f":gray[✗ {s}]" for s in OVERVIEW_SCREENS)
+        )
+        st.caption(
+            (f"Passes {len(passed)} of {len(OVERVIEW_SCREENS)}." if passed else "Passes none of these.")
+            + (" You hold it." if symbol in held else "")
+            + " The Data explorer shows every check, with the reason for each."
+        )
+        if st.button("Open in Data explorer", key="overview_open"):
+            st.session_state["jump_to_symbol"] = symbol
+            st.switch_page("src/pages/data_explorer.py")
+
+    section("Screen history")
+    render_snapshot_controls(universe)
 
 
 def render_threshold_controls(
@@ -1554,26 +1686,16 @@ moats_configs = {k: v for k, v in MOAT_METRIC_CONFIG.items() if v["group"] == "m
 nalanda_configs = {k: v for k, v in MOAT_METRIC_CONFIG.items() if v["group"] == "nalanda"}
 
 (
-    tab_ssgr,
-    tab_moats,
-    tab_nalanda,
-    tab_nalanda_funnel,
-    tab_ccp,
-    tab_vijay_malik,
-    tab_vijay_malik_pro,
-    tab_net_net,
-    tab_vantage,
-    tab_magic_formula,
-    tab_relative_valuation,
-    tab_market_share,
-    tab_underestimated,
-    tab_insights,
-) = st.tabs(
-    [
-        "SSGR", "Moats", "Nalanda's F", "Nalanda Funnel", "CCP", "Vijay Malik", "Vijay Malik Pro", "Net-Net", "Vantage",
-        "Magic Formula", "Relative Valuation", "Market Share", "Underestimated", "Insights",
-    ]
-)
+    tab_overview, tab_magic_formula, tab_vijay_malik, tab_ccp, tab_underestimated, tab_more,
+) = st.tabs(["Overview", "Magic Formula", "Vijay Malik", "CCP", "Underestimated", "More screens"])
+with tab_more:
+    (
+        tab_ssgr, tab_moats, tab_nalanda, tab_nalanda_funnel, tab_vijay_malik_pro, tab_net_net, tab_vantage,
+        tab_relative_valuation, tab_market_share, tab_insights,
+    ) = st.tabs([
+        "SSGR", "Moats", "Nalanda's F", "Nalanda Funnel", "Vijay Malik Pro", "Net-Net", "Vantage", "Relative Valuation",
+        "Market Share", "Insights",
+    ])
 
 with tab_ssgr:
     st.subheader("SSGR Screen")
@@ -1643,3 +1765,8 @@ with tab_underestimated:
 
 with tab_insights:
     render_insights_tab(universe, sheets)
+
+# Filled last, though it's the first tab: the other tabs save their thresholds as they draw, so the Overview then
+# reflects a change made in this same run.
+with tab_overview:
+    render_overview(universe, sheets)

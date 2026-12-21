@@ -507,3 +507,91 @@ def summarize_track_record(per_snapshot: pd.DataFrame, pick_returns_by_list: dic
         })
     summary = pd.DataFrame(rows, columns=SUMMARY_COLUMNS)
     return summary.sort_values("Excess Return (pp)", ascending=False, na_position="last").reset_index(drop=True)
+
+
+# --------------------------------------------------------------------------
+# Screens page overview
+# --------------------------------------------------------------------------
+
+# One verdict per screen, for the selective screens only: SSGR, Relative Valuation and Market Share pass hundreds of
+# companies each, and the Moats and Vijay Malik Pro sub-checks aren't screens on their own.
+OVERVIEW_SCREENS = {
+    "Magic Formula": {"columns": ["Magic Formula – Plain WC", "Magic Formula – Ex Cash"]},
+    "Vijay Malik": {"columns": ["Vijay Malik"]},
+    "CCP": {"columns": ["CCP – Regular ROCE", "CCP – Nalanda's F"]},
+    "Underestimated": {"columns": ["Underestimated"]},
+    "Nalanda's F": {"columns": ["Nalanda Final"]},
+    "Moats": {"score": "Moats Score", "at_least": 5},
+    "Vijay Malik Pro": {"score": "Vijay Malik Pro Score", "at_least": 8},
+    "Net-Net": {"columns": ["Net-Net – Full Current Assets", "Net-Net – Cash+Inv+Rec"]},
+    "Vantage": {"columns": ["Vantage"]},
+}
+MAIN_SCREENS = ["Magic Formula", "Vijay Malik", "CCP", "Underestimated"]
+# How each main screen's best names are picked: (column, ascending) pairs, applied in order.
+TOP_NAME_ORDER = {
+    "Magic Formula": [("Magic Rank – Plain WC", True), ("Magic Rank – Ex Cash", True)],
+    "Vijay Malik": [("Vijay Malik Pro Score", False), ("Market Cap (Cr)", False)],
+    "CCP": [("Market Cap (Cr)", False)],
+    "Underestimated": [("Underestimated Rank", True), ("Market Cap (Cr)", False)],
+}
+
+
+def screen_verdicts(frame: pd.DataFrame) -> pd.DataFrame:
+    """Which companies each OVERVIEW_SCREENS screen passes, from a snapshot frame (build_screen_snapshot or
+    load_snapshot): one bool column per screen, indexed by Symbol. A column missing from an older snapshot counts
+    as not passing."""
+    out = {}
+    for name, rule in OVERVIEW_SCREENS.items():
+        if "score" in rule:
+            score = pd.to_numeric(frame.get(rule["score"], pd.Series(np.nan, index=frame.index)), errors="coerce")
+            out[name] = (score >= rule["at_least"]).fillna(False)
+        else:
+            passed = pd.Series(False, index=frame.index)
+            for column in rule["columns"]:
+                if column in frame:
+                    passed |= (frame[column] == True).fillna(False)  # noqa: E712 (NA must not match)
+            out[name] = passed
+    return pd.DataFrame(out).astype(bool).set_axis(frame["Symbol"].astype(str), axis=0).groupby(level=0).any()
+
+
+def verdict_changes(now: pd.DataFrame, before: pd.DataFrame | None) -> pd.DataFrame:
+    """Per screen in `now` (screen_verdicts output): On list, New and Gone (sorted symbol lists) against `before`.
+    With no `before`, New and Gone are None."""
+    rows = []
+    for screen in now.columns:
+        current = set(now.index[now[screen]])
+        if before is None or screen not in before:
+            rows.append({"Screen": screen, "On list": len(current), "New": None, "Gone": None})
+            continue
+        earlier = set(before.index[before[screen]])
+        rows.append({"Screen": screen, "On list": len(current), "New": sorted(current - earlier), "Gone": sorted(earlier - current)})
+    return pd.DataFrame(rows).set_index("Screen")
+
+
+def top_names(frame: pd.DataFrame, verdicts: pd.DataFrame, screen: str, count: int = 3) -> list[str]:
+    """The best `count` companies on a main screen's list, by TOP_NAME_ORDER."""
+    on_list = frame[frame["Symbol"].astype(str).isin(verdicts.index[verdicts[screen]])].drop_duplicates("Symbol").copy()
+    keys = [(column, ascending) for column, ascending in TOP_NAME_ORDER.get(screen, [("Market Cap (Cr)", False)]) if column in on_list]
+    for column, _ in keys:
+        on_list[column] = pd.to_numeric(on_list[column], errors="coerce")
+    if keys:
+        on_list = on_list.sort_values([c for c, _ in keys], ascending=[a for _, a in keys], na_position="last")
+    return on_list["Symbol"].astype(str).head(count).tolist()
+
+
+def screen_agreement(verdicts: pd.DataFrame, frame: pd.DataFrame, at_least: int = 2) -> pd.DataFrame:
+    """Companies on at least `at_least` screens: the screen_verdicts columns plus Screens (how many) and Market Cap
+    (Cr), most screens first, then largest."""
+    count = verdicts.sum(axis=1)
+    caps = frame.drop_duplicates("Symbol").set_index(frame.drop_duplicates("Symbol")["Symbol"].astype(str))["Market Cap (Cr)"]
+    out = verdicts[count >= at_least].assign(Screens=count[count >= at_least])
+    out["Market Cap (Cr)"] = pd.to_numeric(caps.reindex(out.index), errors="coerce")
+    return out.sort_values(["Screens", "Market Cap (Cr)"], ascending=[False, False])
+
+
+def baseline_snapshot(today: date | None = None, folder: str = SNAPSHOT_FOLDER) -> date | None:
+    """The snapshot to compare today's lists with: the latest one saved before today (one saved today would show
+    no changes), else None."""
+    today = today or date.today()
+    earlier = [d for d in list_snapshots(folder) if d < today]
+    return earlier[-1] if earlier else None
