@@ -192,7 +192,7 @@ def drill_through(event, df: pd.DataFrame) -> None:
 
 
 # ================================================================================ Overview
-TOP_LABELS = {"Magic Formula": "Top ranked", "Vijay Malik": "Highest Pro score", "CCP": "Largest", "Underestimated": "Cheapest"}
+TOP_LABELS = {"Magic Formula": "Top ranked", "Vijay Malik Pro": "Highest score", "CCP": "Largest", "Underestimated": "Cheapest"}
 
 
 @st.cache_data(show_spinner=False)
@@ -1686,14 +1686,14 @@ moats_configs = {k: v for k, v in MOAT_METRIC_CONFIG.items() if v["group"] == "m
 nalanda_configs = {k: v for k, v in MOAT_METRIC_CONFIG.items() if v["group"] == "nalanda"}
 
 (
-    tab_overview, tab_magic_formula, tab_vijay_malik, tab_ccp, tab_underestimated, tab_more,
-) = st.tabs(["Overview", "Magic Formula", "Vijay Malik", "CCP", "Underestimated", "More screens"])
+    tab_overview, tab_magic_formula, tab_vijay_malik_pro, tab_ccp, tab_underestimated, tab_more,
+) = st.tabs(["Overview", "Magic Formula", "Vijay Malik Pro", "CCP", "Underestimated", "More screens"])
 with tab_more:
     (
-        tab_ssgr, tab_moats, tab_nalanda, tab_nalanda_funnel, tab_vijay_malik_pro, tab_net_net, tab_vantage,
+        tab_ssgr, tab_moats, tab_nalanda, tab_nalanda_funnel, tab_vijay_malik, tab_net_net, tab_vantage,
         tab_relative_valuation, tab_market_share, tab_insights,
     ) = st.tabs([
-        "SSGR", "Moats", "Nalanda's F", "Nalanda Funnel", "Vijay Malik Pro", "Net-Net", "Vantage", "Relative Valuation",
+        "SSGR", "Moats", "Nalanda's F", "Nalanda Funnel", "Vijay Malik", "Net-Net", "Vantage", "Relative Valuation",
         "Market Share", "Insights",
     ])
 

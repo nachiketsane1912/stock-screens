@@ -16,22 +16,13 @@ from data_loader import (
     VIJAY_MALIK_PRO_CHECKS,
 )
 from history import (
-    DEFAULT_BENCHMARK_FLOOR,
     SCREEN_COLUMNS,
     SNAPSHOT_COLUMNS,
-    build_list_definitions,
     build_screen_snapshot,
-    find_horizon_snapshot,
-    list_mask,
-    list_market_cap_floor,
     list_snapshots,
     load_snapshot,
-    measure_list,
-    pick_returns,
     save_screen_snapshot,
     snapshot_problem,
-    summarize_track_record,
-    track_record,
 )
 from overrides import resolve_overrides
 from test_data_loader import make_universe_df
@@ -273,135 +264,6 @@ def test_snapshot_problem_refuses_missing_cache_and_bad_prices():
     assert "40%" in snapshot_problem(universe)
 
 
-# --- Returns -----------------------------------------------------------------------
-
-def _snap(rows: list[tuple]) -> pd.DataFrame:
-    """rows: (Symbol, Market Cap, CMP, passes 'Vantage'?)"""
-    frame = pd.DataFrame(rows, columns=["Symbol", "Market Cap (Cr)", "CMP", "Vantage"])
-    frame["Basic Industry"] = "BI"
-    frame["Vantage"] = frame["Vantage"].astype(object)
-    return frame
-
-
-VANTAGE = {"name": "Vantage", "kind": "screen", "column": "Vantage", "floor": None}
-
-
-def test_market_cap_return_ignores_a_split():
-    start = _snap([("SPLIT", 1000.0, 1000.0, True)])
-    end = _snap([("SPLIT", 1000.0, 100.0, True)])  # 1:10 split: CMP -90%, Market Cap unchanged
-    picks = pick_returns(start, end, list_mask(start, VANTAGE))
-    assert picks.loc[0, "Return (%)"] == pytest.approx(0.0)
-
-
-def test_pick_missing_at_end_is_counted_and_excluded():
-    start = _snap([("UP", 1000.0, 1.0, True), ("GONE", 1000.0, 1.0, True), ("ZERO", 1000.0, 1.0, True)])
-    end = _snap([("UP", 1500.0, 1.0, True), ("ZERO", np.nan, 1.0, True)])  # GONE dropped; ZERO lost its price
-    stats, picks = measure_list(start, end, VANTAGE, {})
-    assert stats["Picks"] == 3
-    assert stats["Missing at end"] == 2
-    assert stats["Measured"] == 1
-    assert stats["Average Return (%)"] == pytest.approx(50.0)  # not (50 - 100 - 100)/3, not (50 + 0 + 0)/3
-    assert picks.set_index("Symbol").loc["GONE", "Missing at end"]
-
-
-def test_benchmark_respects_the_list_market_cap_floor():
-    start = _snap([
-        ("BIG_PICK", 6000.0, 1.0, True),
-        ("BIG_OTHER", 8000.0, 1.0, False),
-        ("SMALL", 100.0, 1.0, False),  # below the 5,000 Cr floor -> not in the benchmark
-    ])
-    end = _snap([("BIG_PICK", 6600.0, 1.0, True), ("BIG_OTHER", 8800.0, 1.0, False), ("SMALL", 1000.0, 1.0, False)])
-    magic_like = {"name": "x", "kind": "screen", "column": "Vantage", "floor": "magic_formula"}
-    meta = {"overrides": {"magic_formula": {"min_market_cap": 5000.0}}}
-    stats, _ = measure_list(start, end, magic_like, meta)
-    assert stats["Benchmark Floor (Cr)"] == 5000.0
-    assert stats["Benchmark Companies"] == 2
-    assert stats["Benchmark Return (%)"] == pytest.approx(10.0)  # SMALL's +900% excluded
-    assert stats["Excess Return (pp)"] == pytest.approx(0.0)
-
-
-def test_list_without_floor_or_with_floor_off_uses_500_cr():
-    assert list_market_cap_floor({"floor": None}, {}) == DEFAULT_BENCHMARK_FLOOR
-    net_net = {"floor": "net_net"}
-    assert list_market_cap_floor(net_net, {"overrides": {"net_net": {"min_mcap": 0.0}}}) == DEFAULT_BENCHMARK_FLOOR
-    assert list_market_cap_floor(net_net, {"overrides": {"net_net": {"min_mcap": 800.0}}}) == 800.0
-    # Missing from the saved overrides -> that screen's own default (Magic Formula: 2,000 Cr).
-    assert list_market_cap_floor({"floor": "magic_formula"}, {"overrides": {}}) == 2000.0
-
-
-def test_horizon_matching_within_ten_days_else_blank():
-    start = date(2026, 1, 15)
-    available = [start, date(2026, 2, 3), date(2026, 2, 20), date(2026, 4, 30)]
-    assert find_horizon_snapshot(start, available, 1) == date(2026, 2, 20)  # target Feb 15; Feb 3 is 12 days off
-    assert find_horizon_snapshot(start, available, 3) is None  # target Apr 15; Apr 30 is 15 days off
-    assert find_horizon_snapshot(start, [date(2026, 4, 25)], 3) == date(2026, 4, 25)  # exactly 10 days
-    assert find_horizon_snapshot(start, [start], 1) is None
-
-
-def test_track_record_leaves_unmatched_horizon_blank():
-    a = _snap([("X", 100.0, 1.0, True)])
-    b = _snap([("X", 120.0, 1.0, True)])
-    snapshots = {date(2026, 1, 1): (a, {}), date(2026, 2, 1): (b, {})}
-    per_snapshot, _ = track_record(snapshots, [VANTAGE], "1 month")
-    assert list(per_snapshot["Snapshot"]) == ["2026-01-01"]  # Feb 1 has no later snapshot -> no row
-    assert per_snapshot.loc[0, "Average Return (%)"] == pytest.approx(20.0)
-    assert per_snapshot.loc[0, "End"] == "2026-02-01"
-    empty, _ = track_record(snapshots, [VANTAGE], "12 months")
-    assert empty.empty
-
-
-def test_track_record_live_uses_the_live_frame():
-    a = _snap([("X", 100.0, 1.0, True)])
-    live = pd.DataFrame({"Symbol": ["X"], "Market Cap (Cr)": [90.0]})
-    per_snapshot, _ = track_record({date(2026, 1, 1): (a, {})}, [VANTAGE], "To today (live)", live_frame=live)
-    assert per_snapshot.loc[0, "Average Return (%)"] == pytest.approx(-10.0)
-    assert per_snapshot.loc[0, "End"] == "today (live)"
-
-
-def test_magic_formula_top_n_uses_stored_rank_including_three():
-    frame = pd.DataFrame({
-        "Symbol": list("ABCDEF"),
-        "Magic Rank – Plain WC": [1.0, 2.0, 3.0, 4.0, np.nan, 3.0],  # F ties at 3 (method="min")
-    })
-    top3 = next(d for d in build_list_definitions(magic_n=3) if d["name"] == "Magic Formula Plain WC – top 3")
-    assert list(frame.loc[list_mask(frame, top3), "Symbol"]) == ["A", "B", "C", "F"]
-    top10 = next(d for d in build_list_definitions() if d["name"] == "Magic Formula Plain WC – top 10")
-    assert list(frame.loc[list_mask(frame, top10), "Symbol"]) == ["A", "B", "C", "D", "F"]
-
-
-def test_score_and_underestimated_lists():
-    frame = pd.DataFrame({
-        "Symbol": list("ABCD"),
-        "Moats Score": [7, 6, 5, 0],
-        "Underestimated Track": ["Non-financial", "Non-financial", "Financial", "Non-financial"],
-        "Underestimated Rank": [2.0, 1.0, 1.0, np.nan],
-    })
-    defs = {d["name"]: d for d in build_list_definitions(moats_n=6, ue_n=1)}
-    assert list(frame.loc[list_mask(frame, defs["Moats Score ≥ 6"]), "Symbol"]) == ["A", "B"]
-    assert list(frame.loc[list_mask(frame, defs["Underestimated Non-financial – all survivors"]), "Symbol"]) == ["A", "B"]
-    assert list(frame.loc[list_mask(frame, defs["Underestimated Non-financial – top 1"]), "Symbol"]) == ["B"]
-    assert list(frame.loc[list_mask(frame, defs["Underestimated Financial – all survivors"]), "Symbol"]) == ["C"]
-
-
-def test_summary_averages_snapshots_and_pools_hits():
-    a1 = _snap([("X", 100.0, 1.0, True), ("Y", 100.0, 1.0, True)])
-    a2 = _snap([("X", 120.0, 1.0, True), ("Y", 80.0, 1.0, True)])
-    a3 = _snap([("X", 120.0, 1.0, True), ("Y", 80.0, 1.0, False)])
-    snapshots = {
-        date(2026, 1, 1): (a1, {}),
-        date(2026, 2, 1): (a2, {}),
-        date(2026, 3, 1): (a3, {}),
-    }
-    per_snapshot, pooled = track_record(snapshots, [VANTAGE], "1 month")
-    summary = summarize_track_record(per_snapshot, pooled)
-    row = summary.iloc[0]
-    # Jan->Feb: X +20, Y -20 -> avg 0. Feb->Mar: X 0, Y 0 -> avg 0.
-    assert row["Snapshots"] == 2
-    assert row["Average Return (%)"] == pytest.approx(0.0)
-    assert row["Hit Rate (%)"] == pytest.approx(25.0)  # 1 positive of 4 measured picks
-    assert row["Avg Picks"] == pytest.approx(2.0)
-
-
 # --- Nalanda Funnel columns -----------------------------------------------------------
 
 def test_snapshot_has_nalanda_funnel_columns_and_records_the_funnel_settings():
@@ -417,34 +279,6 @@ def test_snapshot_has_nalanda_funnel_columns_and_records_the_funnel_settings():
     assert meta["overrides"]["nalanda_funnel"]["roce_threshold"] == 25
     # The fixture's D/E of 40% fails D1, so both verdicts are a definite False.
     assert (frame["Nalanda Final"] == False).all()  # noqa: E712
-
-
-def test_snapshot_saved_before_the_funnel_still_loads(tmp_path):
-    universe = _small_universe()
-    frame, meta = build_screen_snapshot(
-        universe, resolve_overrides({}), snapshot_date=date(2026, 11, 20), raw_modified="x", git_commit="abc"
-    )
-    old = frame.drop(columns=["Nalanda Risk Gates", "Nalanda Final"])
-    del meta["overrides"]["nalanda_funnel"]
-    save_screen_snapshot(old, meta, str(tmp_path))
-
-    loaded, _ = load_snapshot(date(2026, 11, 20), str(tmp_path))
-    assert loaded["Nalanda Final"].isna().all() and loaded["Nalanda Risk Gates"].isna().all()
-    nalanda_final = next(d for d in build_list_definitions() if d["name"] == "Nalanda Final")
-    assert not list_mask(loaded, nalanda_final).any()  # no verdict -> no picks, no error
-
-
-def test_track_record_can_measure_the_nalanda_final_list():
-    nalanda_final = next(d for d in build_list_definitions() if d["name"] == "Nalanda Final")
-    start = pd.DataFrame({
-        "Symbol": ["PICK", "OTHER"], "Market Cap (Cr)": [1000.0, 1000.0], "CMP": [1.0, 1.0],
-        "Basic Industry": ["BI", "BI"], "Nalanda Final": pd.Series([True, False], dtype=object),
-    })
-    end = start.assign(**{"Market Cap (Cr)": [1200.0, 1000.0]})
-    stats, picks = measure_list(start, end, nalanda_final, {})
-    assert stats["Picks"] == 1 and list(picks["Symbol"]) == ["PICK"]
-    assert stats["Average Return (%)"] == pytest.approx(20.0)
-    assert stats["Benchmark Floor (Cr)"] == DEFAULT_BENCHMARK_FLOOR
 
 
 # --- Magic Formula definition version (SPEC - Magic Formula inputs.md) ----------------

@@ -1,49 +1,48 @@
-import json
-from datetime import date
 import os
+from datetime import date
 
 import pandas as pd
 import streamlit as st
 
-from charts import render_trend_chart
-from data_loader import (
-    UNIVERSE_CACHE_FILE,
-    RAW_FILE,
-    load_raw,
-    load_universe_cache,
-    merge_market_data,
-    merge_ownership_data,
-)
+from charts import render_pick_returns, render_screen_scoreboard
 from history import (
-    HORIZON_TOLERANCE_DAYS,
-    HORIZONS,
-    LIVE_HORIZON,
+    JUDGE_AFTER_MONTHS,
+    LEAD_MARGIN_PP,
+    MAIN_SCREENS,
+    MARKET_FLOOR_CR,
+    OVERVIEW_SCREENS,
     SNAPSHOT_FOLDER,
-    build_list_definitions,
-    build_screen_snapshot,
-    list_mask,
+    cohort_picks,
+    cohort_record,
+    fixed_horizons,
     list_snapshots,
     load_snapshot,
     magic_formula_version_note,
-    measure_list,
-    resolve_end_point,
-    summarize_track_record,
-    track_record,
+    monthly_cohorts,
+    screen_available,
+    screen_scoreboard,
+    screen_verdicts,
+    track_record_headline,
 )
 from layout import section
+from prices import close_panel, index_closes, store_available
 from tables import style_diverging, style_tri_state, tri_state_column_config
 
 st.title("Track Record")
 
 snapshot_dates = list_snapshots()
-st.caption(
-    f"**{len(snapshot_dates)} snapshot(s) saved.** Fewer than 12 monthly snapshots is too little data to judge a "
-    "screen. Don't change thresholds based on a few months of results."
-)
-
 if not snapshot_dates:
-    st.info("No screen snapshots yet. Save one with **Save monthly snapshot** on the Screens page.")
+    st.info("No screen snapshots yet. Save one at the bottom of the Overview tab on the Screens page.")
     st.stop()
+if not store_available():
+    st.info("This page prices picks from the `Market data` folder, which wasn't found. Run `fetch_india.bat` there.")
+    st.stop()
+
+cohorts = monthly_cohorts(snapshot_dates)
+
+
+def signed(value: float) -> str:
+    return f"{value:+.1f}%".replace("-", "−")
 
 
 def _mtime(path: str) -> float:
@@ -51,193 +50,132 @@ def _mtime(path: str) -> float:
 
 
 @st.cache_data(show_spinner="Loading screen snapshots…")
-def load_all_snapshots(signature: tuple) -> dict:
-    """Every saved snapshot. `signature` (dates + file mtimes) only exists to
-    invalidate the cache when a snapshot is added or overwritten."""
-    return {snapshot_date: load_snapshot(snapshot_date) for snapshot_date, _ in signature}
+def load_cohorts(signature: tuple) -> dict:
+    """The first snapshot of each month, as (frame, meta). `signature` (dates + file times) only refreshes the cache."""
+    return {day: load_snapshot(day) for day, _ in signature}
 
 
-signature = tuple(
-    (d, _mtime(os.path.join(SNAPSHOT_FOLDER, f"snapshot_{d.isoformat()}.csv"))) for d in snapshot_dates
+@st.cache_data(show_spinner="Reading prices…")
+def load_closes(symbols: tuple, start: date, token: float) -> pd.DataFrame:
+    """Daily closes for every symbol any cohort picked, from a little before the first cohort."""
+    return close_panel(list(symbols), start=pd.Timestamp(start) - pd.Timedelta(days=10))
+
+
+signature = tuple((d, _mtime(os.path.join(SNAPSHOT_FOLDER, f"snapshot_{d.isoformat()}.csv"))) for d in cohorts)
+loaded = load_cohorts(signature)
+snapshots = {day: frame for day, (frame, _) in loaded.items()}
+symbols = tuple(sorted(pd.concat([f["Symbol"].astype(str) for f in snapshots.values()]).unique()))
+closes = load_closes(symbols, cohorts[0], _mtime(os.path.join(SNAPSHOT_FOLDER, "..")))
+if closes.empty:
+    st.info("No prices found for the snapshots' companies in the `Market data` folder.")
+    st.stop()
+last_price_day = closes.index[-1]
+
+per_cohort = pd.concat([cohort_record(snapshots[d], closes, d) for d in cohorts], ignore_index=True)
+board = screen_scoreboard(per_cohort)
+oldest = (last_price_day.date() - cohorts[0]).days
+
+# --- Headline and scoreboard ---------------------------------------------------------
+st.subheader(track_record_headline(board, len(cohorts)))
+st.caption(
+    f"{len(cohorts)} monthly {'group' if len(cohorts) == 1 else 'groups'} of picks ("
+    + ", ".join(f"{d.day} {d:%b %Y}" for d in cohorts)
+    + f"), priced to {last_price_day:%d %b %Y}; the oldest is {oldest} days old. "
+    f"A screen's record starts to mean something after {JUDGE_AFTER_MONTHS} months."
 )
-snapshots = load_all_snapshots(signature)
-
-# Live end point ("to today"): the current Market sheet, for every symbol any
-# snapshot ever held — so a pick that has since dropped out of the universe
-# cache is still priced if the Market sheet has it.
-live_frame = None
-sheets = None
-try:
-    sheets = load_raw()
-except RuntimeError as exc:
-    st.warning(f"Live returns unavailable: {exc}")
-if sheets is not None:
-    all_symbols = pd.concat([frame["Symbol"] for frame, _ in snapshots.values()]).drop_duplicates()
-    live_frame = merge_market_data(pd.DataFrame({"Symbol": all_symbols}), sheets)[["Symbol", "Market Cap (Cr)"]]
-
-# --- Controls -----------------------------------------------------------------
-range_col, horizon_col = st.columns(2)
-if len(snapshot_dates) > 1:
-    range_start, range_end = range_col.select_slider(
-        "Snapshot range",
-        options=snapshot_dates,
-        value=(snapshot_dates[0], snapshot_dates[-1]),
-        format_func=lambda d: d.strftime("%d %b %Y"),
+render_screen_scoreboard(board, per_cohort, LEAD_MARGIN_PP)
+nifty = index_closes("NIFTY 500")
+nifty_note = ""
+if len(nifty):
+    moves = [(nifty.iloc[-1] / nifty[nifty.index <= pd.Timestamp(d)].iloc[-1] - 1) * 100 for d in cohorts if (nifty.index <= pd.Timestamp(d)).any()]
+    nifty_note = " For reference, the Nifty 500 moved " + ", ".join(f"{m:+.1f}%" for m in moves) + " over the same months."
+st.caption(
+    f"Each bar is a screen's average lead over the market, each month counting once; the dots are the months. "
+    f"\"The market\" is the average return of every company worth ₹{MARKET_FLOOR_CR:,.0f} Cr or more in that "
+    f"month's snapshot, which suits screens that pick smaller companies. Within ±{LEAD_MARGIN_PP:.0f} point counts "
+    "as level." + nifty_note
+)
+older_magic = [d for d in cohorts if magic_formula_version_note(loaded[d][1], None)]
+if older_magic:
+    st.caption(
+        magic_formula_version_note(loaded[older_magic[-1]][1], None).rstrip(".").replace("earlier picks", "picks from "
+        + " and ".join(f"{d:%B}" for d in older_magic)) + ". They still count in Magic Formula's record."
     )
+missing = board[board["Cohorts"].isna()]["Screen"].tolist()
+if missing:
+    st.caption("Not measured yet: " + ", ".join(missing) + ".")
+
+# --- One screen's picks ---------------------------------------------------------------
+section("How the picks are doing")
+pick_col, month_col = st.columns([3, 1])
+screen_order = MAIN_SCREENS + [s for s in OVERVIEW_SCREENS if s not in MAIN_SCREENS]
+screen = pick_col.segmented_control("Screen", screen_order, default=MAIN_SCREENS[0], required=True, key="track_record_screen")
+measured_months = [d for d in cohorts if screen_available(snapshots[d])[screen]]
+if not measured_months:
+    st.info(f"No snapshot has {screen} verdicts yet.")
+    st.stop()
+month = month_col.selectbox("Picked in", list(reversed(measured_months)), format_func=lambda d: f"{d:%B %Y}", key="track_record_month")
+row = per_cohort[(per_cohort["Cohort"] == month) & (per_cohort["Screen"] == screen)].iloc[0]
+picks = cohort_picks(snapshots[month], closes, month, screen)
+if picks.empty:
+    st.markdown(f"{screen} picked no companies on {month:%d %b %Y}.")
 else:
-    range_start = range_end = snapshot_dates[0]
-    range_col.markdown(f"**Snapshot range**  \nOnly one snapshot so far: {range_start:%d %b %Y}")
-start_dates = [d for d in snapshot_dates if range_start <= d <= range_end]
-
-horizon_options = list(HORIZONS) + [LIVE_HORIZON]
-horizon = horizon_col.selectbox(
-    "Horizon",
-    horizon_options,
-    index=len(horizon_options) - 1 if len(snapshot_dates) < 2 else 0,
-    help=f"Fixed horizons use the first later snapshot within ±{HORIZON_TOLERANCE_DAYS} days of the start date "
-    "plus that many months — never an estimate. 'To today' prices picks with the current Market sheet.",
-)
-
-n1, n2, n3, n4 = st.columns(4)
-moats_n = n1.number_input("Moats Score ≥", min_value=0, max_value=7, value=6, step=1)
-vmp_n = n2.number_input("Vijay Malik Pro Score ≥", min_value=0, max_value=9, value=8, step=1)
-magic_n = n3.number_input("Magic Formula top N", min_value=1, max_value=100, value=10, step=1)
-ue_n = n4.number_input("Underestimated top N", min_value=1, max_value=100, value=10, step=1)
-list_defs = build_list_definitions(int(moats_n), int(vmp_n), int(magic_n), int(ue_n))
-
-if horizon == LIVE_HORIZON and live_frame is None:
-    st.info("Live returns need the workbook — close it in Excel, then reload.")
-    st.stop()
-
-per_snapshot, pooled_returns = track_record(snapshots, list_defs, horizon, live_frame, start_dates)
-if per_snapshot.empty:
-    st.info(
-        f"No snapshot in this range has a later snapshot about {horizon} after it (±{HORIZON_TOLERANCE_DAYS} days), "
-        f"so there is nothing to measure yet. Pick **{LIVE_HORIZON}**, or save more monthly snapshots."
+    lead = row["Lead (pp)"]
+    verdict = "level with" if abs(lead) < LEAD_MARGIN_PP else ("ahead of" if lead > 0 else "behind")
+    st.markdown(
+        f"**{screen}{"'" if screen.endswith("s") else "'s"} {int(row['Priced'])} picks of {month.day} {month:%b} are {verdict} the market**: "
+        f"{signed(row['Average (%)'])} on average against {signed(row['Market (%)'])}, and "
+        f"{row['Ahead (%)']:.0f}% of them are ahead."
     )
-    st.stop()
+    render_pick_returns(picks, row["Market (%)"])
 
-st.caption(
-    "Returns are the change in **Market Cap**, not share price — the workbook has no split/bonus adjustment, so a "
-    "split would look like a crash in CMP but leaves Market Cap unchanged. Known gaps: dividends are excluded "
-    "(understates high-payout picks); fresh equity issues overstate the return slightly; buybacks understate it. "
-    "Picks with no Market Cap at the end (delisted, merged, renamed or dropped) are counted under "
-    "**Missing at End** and left out of the returns; picks with no Market Cap at the start can't be measured. "
-    "Benchmark: equal-weighted return of every company in the same snapshot at or above the list's own Market "
-    "Cap floor (₹500 Cr if the list has none)."
-)
-
-# --- Summary ------------------------------------------------------------------
-section("Summary")
-summary = summarize_track_record(per_snapshot, pooled_returns)
-pct_cols = [
-    "Average Return (%)", "Median Return (%)", "Hit Rate (%)", "Benchmark Return (%)", "Missing at End (%)",
-]
-st.dataframe(
-    style_diverging(summary.style, ["Excess Return (pp)"]),
-    use_container_width=True,
-    hide_index=True,
-    column_config={
-        **{c: st.column_config.NumberColumn(format="%.2f%%") for c in pct_cols},
-        "Excess Return (pp)": st.column_config.NumberColumn(format="%+.2f pp"),
-        "Avg Picks": st.column_config.NumberColumn(format="%.1f"),
-    },
-)
-
-
-def _end_meta(start: date) -> dict | None:
-    """The end point's meta for a start snapshot (None = live or no end point)."""
-    end_point = resolve_end_point(start, snapshot_dates, horizon)
-    return None if end_point in (None, "live") else snapshots[end_point][1]
-
-
-magic_notes = {
-    magic_formula_version_note(snapshots[start][1], _end_meta(start))
-    for start in start_dates
-    if resolve_end_point(start, snapshot_dates, horizon) is not None
-}
-magic_notes.discard(None)
-if magic_notes:
-    st.caption(f"Magic Formula lists: {next(iter(magic_notes))}")
-st.caption(
-    "Average, benchmark and excess return are the mean of each snapshot's equal-weighted figure (as if the list "
-    "were bought fresh at every snapshot). Median and hit rate (share of picks with a positive return) pool every "
-    "measured pick. Snapshots = snapshots in which the list had at least one measurable pick."
-)
-
-# --- Excess return per snapshot -------------------------------------------------
-section("Excess return per snapshot")
-list_names = [d["name"] for d in list_defs]
-default_list = summary["List"].iloc[0] if not summary.empty else list_names[0]
-chosen_list = st.selectbox("List", list_names, index=list_names.index(default_list), key="track_record_list")
-chosen_def = next(d for d in list_defs if d["name"] == chosen_list)
-chosen_rows = per_snapshot[per_snapshot["List"] == chosen_list]
-excess_frame = chosen_rows.set_index("Snapshot")[["Excess Return (pp)"]]
-render_trend_chart(excess_frame, x_field="Snapshot", x_type="N")
-st.caption("One point per start snapshot, so a single lucky month shows up as one point, not a trend.")
-
-# --- Picks ----------------------------------------------------------------------
-section("Picks")
-start_options = list(chosen_rows["Snapshot"])
-chosen_start_label = st.selectbox("Snapshot", start_options, index=len(start_options) - 1, key="track_record_snapshot")
-chosen_start = next(d for d in start_dates if d.isoformat() == chosen_start_label)
-start_frame, start_meta = snapshots[chosen_start]
-end = resolve_end_point(chosen_start, snapshot_dates, horizon)
-end_frame = live_frame if end == "live" else snapshots[end][0]
-stats, picks = measure_list(start_frame, end_frame, chosen_def, start_meta)
-
-
-@st.cache_data(show_spinner="Checking which picks still pass today…")
-def todays_snapshot(overrides_json: str, cache_mtime: float, raw_mtime: float) -> pd.DataFrame:
-    """Today's verdicts under the *start snapshot's own* thresholds — "still
-    passing the same screen". The mtimes only invalidate the cache."""
-    universe = load_universe_cache()
-    if universe is None:
-        return pd.DataFrame()
-    sheets_now = load_raw()
-    universe = merge_ownership_data(merge_market_data(universe, sheets_now), sheets_now)
-    frame, _ = build_screen_snapshot(universe, json.loads(overrides_json), raw_modified="", git_commit="")
-    return frame
-
-
-still_passing = pd.Series(pd.NA, index=picks.index, dtype=object)
-if sheets is not None:
-    today_frame = todays_snapshot(
-        json.dumps(start_meta.get("overrides", {}), sort_keys=True), _mtime(UNIVERSE_CACHE_FILE), _mtime(RAW_FILE)
+    latest = snapshot_dates[-1]
+    still = screen_verdicts(load_snapshot(latest)[0])[screen] if screen_available(load_snapshot(latest)[0])[screen] else None
+    table = picks.assign(**{"Still on the list": picks["Symbol"].map(lambda s: bool(still.get(s, False)) if still is not None else pd.NA).astype(object)})
+    unpriced = int(table["Return (%)"].isna().sum())
+    st.caption(
+        f"\"Still on the list\" is from the latest snapshot ({latest:%d %b %Y}). "
+        + (f"{unpriced} {'pick has' if unpriced == 1 else 'picks have'} no price in the Market data folder. " if unpriced else "")
+        + "Prices are adjusted for splits and bonuses, not dividends. Click a row to open it in the Data explorer."
     )
-    if not today_frame.empty:
-        passing_today = set(today_frame.loc[list_mask(today_frame, chosen_def), "Symbol"])
-        in_universe_today = set(today_frame["Symbol"])
-        still_passing = picks["Symbol"].map(
-            lambda s: (s in passing_today) if s in in_universe_today else pd.NA
-        ).astype(object)
-picks["Still passing today"] = still_passing
+    event = st.dataframe(
+        style_diverging(style_tri_state(table, ["Still on the list"]), ["Return (%)"]),
+        width="stretch", hide_index=True, on_select="rerun", selection_mode="single-row", key="track_record_picks",
+        column_config={
+            "Price then": st.column_config.NumberColumn(f"Price on {month.day} {month:%b}", format="₹ %,.2f"),
+            "Price now": st.column_config.NumberColumn(f"Price on {last_price_day.day} {last_price_day:%b}", format="₹ %,.2f"),
+            "Return (%)": st.column_config.NumberColumn("Return", format="%+.1f%%"),
+            **tri_state_column_config(["Still on the list"]),
+        },
+    )
+    if event.selection.rows:
+        st.session_state["jump_to_symbol"] = table.iloc[event.selection.rows[0]]["Symbol"]
+        st.switch_page("src/pages/data_explorer.py")
 
-end_label = "today (live)" if end == "live" else f"{end:%d %b %Y}"
-if chosen_def.get("floor") == "magic_formula":
-    pick_note = magic_formula_version_note(start_meta, None if end == "live" else snapshots[end][1])
-    if pick_note:
-        st.caption(pick_note)
-st.caption(
-    f"**{chosen_list}**, {chosen_start:%d %b %Y} → {end_label}: {stats['Picks']} picks, "
-    f"{stats['Missing at end']} missing at end. Click a row to open it in the Data Explorer."
-)
-picks = picks.sort_values("Return (%)", ascending=False, na_position="last").reset_index(drop=True)
-picks_styler = style_diverging(style_tri_state(picks, ["Still passing today"]), ["Return (%)"])
-event = st.dataframe(
-    picks_styler,
-    use_container_width=True,
-    hide_index=True,
-    on_select="rerun",
-    selection_mode="single-row",
-    key="track_record_picks",
-    column_config={
-        "Market Cap at A (Cr)": st.column_config.NumberColumn(format="₹ %,.2f"),
-        "Market Cap at B (Cr)": st.column_config.NumberColumn(format="₹ %,.2f"),
-        "Return (%)": st.column_config.NumberColumn(format="%.2f%%"),
-        **tri_state_column_config(["Still passing today"]),
-    },
-)
-if event.selection.rows:
-    st.session_state["jump_to_symbol"] = picks.iloc[event.selection.rows[0]]["Symbol"]
-    st.switch_page("src/pages/data_explorer.py")
+# --- Fixed horizons --------------------------------------------------------------------
+section("After 1, 3, 6 and 12 months")
+horizons = fixed_horizons(snapshots, closes, last_price_day)
+lead_columns = [c for c in horizons.columns if not c.endswith("cohorts") and c != "Screen"]
+if not lead_columns:
+    first_ready = pd.Timestamp(cohorts[0]) + pd.DateOffset(months=1)
+    st.caption(f"Each screen's lead after exactly one month shows here from {first_ready:%d %b %Y}, once prices reach it; "
+               "3, 6 and 12 months follow as the groups age. These are the fair comparison: every group measured over the same time.")
+else:
+    st.caption("Lead over the market, in points, after exactly that long; the number of monthly groups behind each is in brackets.")
+    shown = pd.DataFrame({"Screen": horizons["Screen"]})
+    for column in lead_columns:
+        shown[column] = [("—" if pd.isna(v) else f"{v:+.1f} ({n})") for v, n in zip(horizons[column], horizons[f"{column} cohorts"])]
+    st.dataframe(shown, width="stretch", hide_index=True)
+
+with st.expander("How this is measured"):
+    st.markdown(
+        f"""
+- **Groups:** the first snapshot saved in each calendar month. Snapshots saved later in the month are ignored here.
+- **Screens:** one verdict each, as on the Screens page's Overview: {", ".join(OVERVIEW_SCREENS)}. A month whose
+  snapshot predates a screen doesn't count for it.
+- **Returns:** close on the snapshot date (or the trading day before) to the latest close, from the `Market data`
+  folder (Kite, adjusted for splits and bonuses, not dividends). A pick with no price is left out.
+- **The market:** the average return of every company worth ₹{MARKET_FLOOR_CR:,.0f} Cr or more in that snapshot.
+- **Each group counts once,** so a screen that picks 90 companies doesn't outweigh one that picks 3.
+"""
+    )

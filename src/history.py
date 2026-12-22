@@ -22,7 +22,6 @@ import numpy as np
 import pandas as pd
 
 from data_loader import (
-    MAGIC_FORMULA_DEFAULT_MIN_MARKET_CAP,
     MAGIC_FORMULA_VERSION,
     MOAT_METRIC_CONFIG,
     DATA_FOLDER,
@@ -50,31 +49,6 @@ SNAPSHOT_COLUMNS = (
 # A snapshot with too many missing prices would poison every later comparison.
 MAX_MISSING_MARKET_CAP_SHARE = 0.30
 STALE_AFTER_DAYS = 30
-
-HORIZONS = {"1 month": 1, "3 months": 3, "6 months": 6, "12 months": 12}
-LIVE_HORIZON = "To today (live)"
-HORIZON_TOLERANCE_DAYS = 10
-
-# Benchmark universe for a list with no market-cap floor of its own.
-DEFAULT_BENCHMARK_FLOOR = 500.0
-# (overrides section, key, default used by compute_universe_screens) for every
-# list that has its own market-cap floor.
-FLOOR_SOURCES = {
-    "vijay_malik": ("vijay_malik", "market_cap", 500.0),
-    "net_net": ("net_net", "min_mcap", 0.0),
-    "magic_formula": ("magic_formula", "min_market_cap", MAGIC_FORMULA_DEFAULT_MIN_MARKET_CAP),
-    "relative_valuation": ("relative_valuation", "min_market_cap", 0.0),
-    "underestimated": ("underestimated", "mcap_floor", 500.0),
-}
-_LABEL_FLOOR = {
-    "Vijay Malik": "vijay_malik",
-    "Net-Net – Full Current Assets": "net_net",
-    "Net-Net – Cash+Inv+Rec": "net_net",
-    "Magic Formula – Plain WC": "magic_formula",
-    "Magic Formula – Ex Cash": "magic_formula",
-    "Relative Valuation (P/E)": "relative_valuation",
-    "Underestimated": "underestimated",
-}
 
 
 # --------------------------------------------------------------------------
@@ -298,215 +272,10 @@ def days_since_latest(folder: str = SNAPSHOT_FOLDER, today: date | None = None) 
     return ((today or date.today()) - dates[-1]).days
 
 
-# --------------------------------------------------------------------------
-# Lists to measure
-# --------------------------------------------------------------------------
-
-def build_list_definitions(moats_n: int = 6, vmp_n: int = 8, magic_n: int = 10, ue_n: int = 10) -> list[dict]:
-    """Every list the Track Record page measures. Each is a dict with a
-    display `name`, a `kind`, its parameters and `floor` (a FLOOR_SOURCES key
-    or None)."""
-    lists = [{"name": label, "kind": "screen", "column": label, "floor": _LABEL_FLOOR.get(label)} for label in SCREEN_COLUMNS]
-    lists.append({"name": f"Moats Score ≥ {moats_n}", "kind": "score", "column": "Moats Score", "n": moats_n, "floor": None})
-    lists.append({
-        "name": f"Vijay Malik Pro Score ≥ {vmp_n}", "kind": "score", "column": "Vijay Malik Pro Score", "n": vmp_n,
-        "floor": None,
-    })
-    for name in MAGIC_LISTS:
-        lists.append({
-            "name": f"Magic Formula {name} – top {magic_n}", "kind": "rank", "column": f"Magic Rank – {name}",
-            "n": magic_n, "floor": "magic_formula",
-        })
-    for track in ["Non-financial", "Financial"]:
-        lists.append({"name": f"Underestimated {track} – all survivors", "kind": "underestimated", "track": track,
-                      "n": None, "floor": "underestimated"})
-        lists.append({"name": f"Underestimated {track} – top {ue_n}", "kind": "underestimated", "track": track,
-                      "n": ue_n, "floor": "underestimated"})
-    return lists
-
-
-def list_mask(frame: pd.DataFrame, list_def: dict) -> pd.Series:
-    """Which rows of a snapshot frame are on this list (plain bool Series)."""
-    kind = list_def["kind"]
-    if kind == "screen":
-        return (frame[list_def["column"]] == True).fillna(False).astype(bool)  # noqa: E712
-    if kind == "score":
-        return (pd.to_numeric(frame[list_def["column"]], errors="coerce") >= list_def["n"]).fillna(False)
-    if kind == "rank":
-        return (pd.to_numeric(frame[list_def["column"]], errors="coerce") <= list_def["n"]).fillna(False)
-    if kind == "underestimated":
-        rank = pd.to_numeric(frame["Underestimated Rank"], errors="coerce")
-        on_track = frame["Underestimated Track"] == list_def["track"]
-        mask = rank.notna() & on_track
-        if list_def.get("n") is not None:
-            mask &= rank <= list_def["n"]
-        return mask.fillna(False)
-    raise ValueError(f"Unknown list kind: {kind}")
-
-
-def list_market_cap_floor(list_def: dict, meta: dict) -> float:
-    """The market-cap floor this list's benchmark must respect, read from the
-    snapshot's own saved overrides. A list without a floor (or with the floor
-    switched off, i.e. 0) is benchmarked against companies >= 500 Cr."""
-    source = list_def.get("floor")
-    if source is None:
-        return DEFAULT_BENCHMARK_FLOOR
-    section, key, default = FLOOR_SOURCES[source]
-    value = (meta.get("overrides") or {}).get(section, {}).get(key, default)
-    try:
-        value = float(value)
-    except (TypeError, ValueError):
-        return DEFAULT_BENCHMARK_FLOOR
-    return value if value > 0 else DEFAULT_BENCHMARK_FLOOR
-
-
-# --------------------------------------------------------------------------
-# Returns
-# --------------------------------------------------------------------------
-
-def find_horizon_snapshot(
-    start: date, available: list[date], months: int, tolerance_days: int = HORIZON_TOLERANCE_DAYS
-) -> date | None:
-    """First snapshot after `start` within ±tolerance_days of start + months,
-    or None (the cell is then blank, never estimated)."""
-    target = (pd.Timestamp(start) + pd.DateOffset(months=months)).date()
-    for candidate in sorted(available):
-        if candidate > start and abs((candidate - target).days) <= tolerance_days:
-            return candidate
-    return None
-
-
-def pick_returns(start_frame: pd.DataFrame, end_frame: pd.DataFrame, mask: pd.Series) -> pd.DataFrame:
-    """Per-pick market-cap return from start to end. A pick needs a positive
-    market cap at the start to be measured at all; a pick with no market cap
-    at the end (delisted, merged, renamed, dropped) is flagged `Missing at
-    end` with a NaN return — never treated as -100% or 0%."""
-    picks = start_frame.loc[mask, ["Symbol", "Basic Industry", "Market Cap (Cr)"]].copy()
-    picks = picks.rename(columns={"Market Cap (Cr)": "Market Cap at A (Cr)"})
-    picks["Market Cap at A (Cr)"] = pd.to_numeric(picks["Market Cap at A (Cr)"], errors="coerce")
-    picks = picks[picks["Market Cap at A (Cr)"] > 0]
-
-    end_mcap = (
-        end_frame.drop_duplicates(subset="Symbol", keep="first")
-        .set_index("Symbol")["Market Cap (Cr)"]
-        .pipe(pd.to_numeric, errors="coerce")
-    )
-    picks["Market Cap at B (Cr)"] = picks["Symbol"].map(end_mcap)
-    picks.loc[~(picks["Market Cap at B (Cr)"] > 0), "Market Cap at B (Cr)"] = np.nan
-    picks["Missing at end"] = picks["Market Cap at B (Cr)"].isna()
-    picks["Return (%)"] = (picks["Market Cap at B (Cr)"] / picks["Market Cap at A (Cr)"] - 1) * 100
-    return picks.reset_index(drop=True)
-
-
-def measure_list(
-    start_frame: pd.DataFrame, end_frame: pd.DataFrame, list_def: dict, meta: dict
-) -> tuple[dict, pd.DataFrame]:
-    """One list, one start snapshot, one end point -> (stats, picks)."""
-    picks = pick_returns(start_frame, end_frame, list_mask(start_frame, list_def))
-    floor = list_market_cap_floor(list_def, meta)
-    start_mcap = pd.to_numeric(start_frame["Market Cap (Cr)"], errors="coerce")
-    bench = pick_returns(start_frame, end_frame, (start_mcap >= floor).fillna(False))
-
-    measured = picks["Return (%)"].dropna()
-    bench_measured = bench["Return (%)"].dropna()
-    avg = measured.mean() if len(measured) else np.nan
-    bench_avg = bench_measured.mean() if len(bench_measured) else np.nan
-    stats = {
-        "Picks": int(len(picks)),
-        "Measured": int(len(measured)),
-        "Missing at end": int(picks["Missing at end"].sum()),
-        "Average Return (%)": avg,
-        "Median Return (%)": measured.median() if len(measured) else np.nan,
-        "Hits": int((measured > 0).sum()),
-        "Benchmark Return (%)": bench_avg,
-        "Benchmark Companies": int(len(bench_measured)),
-        "Benchmark Floor (Cr)": floor,
-        "Excess Return (pp)": avg - bench_avg if pd.notna(avg) and pd.notna(bench_avg) else np.nan,
-    }
-    return stats, picks
-
-
-def resolve_end_point(
-    start: date, available: list[date], horizon: str
-) -> date | str | None:
-    """The end point for one start snapshot: a later snapshot date, the
-    string "live", or None if no snapshot matches the horizon."""
-    if horizon == LIVE_HORIZON:
-        return "live"
-    return find_horizon_snapshot(start, available, HORIZONS[horizon])
-
-
-def track_record(
-    snapshots: dict[date, tuple[pd.DataFrame, dict]],
-    list_defs: list[dict],
-    horizon: str,
-    live_frame: pd.DataFrame | None = None,
-    start_dates: list[date] | None = None,
-) -> tuple[pd.DataFrame, dict[str, pd.Series]]:
-    """One row per (list, start snapshot) that has an end point, plus every
-    measured pick's return pooled per list (for the summary's median).
-    `snapshots` holds every saved snapshot (horizon matching may look past
-    the chosen start range); `start_dates` limits which are start points."""
-    available = sorted(snapshots)
-    starts = sorted(start_dates) if start_dates is not None else available
-    rows = []
-    pooled: dict[str, list[pd.Series]] = {}
-    for start in starts:
-        start_frame, meta = snapshots[start]
-        end = resolve_end_point(start, available, horizon)
-        if end is None:
-            continue
-        if end == "live":
-            if live_frame is None:
-                continue
-            end_frame, end_label = live_frame, "today (live)"
-        else:
-            end_frame, end_label = snapshots[end][0], end.isoformat()
-        for list_def in list_defs:
-            stats, picks = measure_list(start_frame, end_frame, list_def, meta)
-            rows.append({"List": list_def["name"], "Snapshot": start.isoformat(), "End": end_label, **stats})
-            pooled.setdefault(list_def["name"], []).append(picks["Return (%)"])
-    pooled_returns = {name: pd.concat(parts, ignore_index=True) for name, parts in pooled.items()}
-    return pd.DataFrame(rows), pooled_returns
-
-
 SUMMARY_COLUMNS = [
     "List", "Snapshots", "Avg Picks", "Average Return (%)", "Median Return (%)", "Hit Rate (%)",
     "Benchmark Return (%)", "Excess Return (pp)", "Missing at End (%)",
 ]
-
-
-def summarize_track_record(per_snapshot: pd.DataFrame, pick_returns_by_list: dict[str, pd.Series] | None = None) -> pd.DataFrame:
-    """One row per list. Average / benchmark / excess are the mean of each
-    snapshot's equal-weighted figure (as if the list were bought fresh at
-    every snapshot); median and hit rate pool every measured pick across
-    snapshots (pass `pick_returns_by_list`, else they're computed from the
-    per-snapshot medians/hits). Sorted by excess return, best first."""
-    if per_snapshot.empty:
-        return pd.DataFrame(columns=SUMMARY_COLUMNS)
-    rows = []
-    for name, group in per_snapshot.groupby("List", sort=False):
-        with_picks = group[group["Measured"] > 0]
-        measured_total = int(group["Measured"].sum())
-        picks_total = int(group["Picks"].sum())
-        if pick_returns_by_list is not None and name in pick_returns_by_list:
-            pooled = pick_returns_by_list[name].dropna()
-            median = pooled.median() if len(pooled) else np.nan
-        else:
-            median = with_picks["Median Return (%)"].median() if len(with_picks) else np.nan
-        rows.append({
-            "List": name,
-            "Snapshots": int(len(with_picks)),
-            "Avg Picks": group["Picks"].mean(),
-            "Average Return (%)": with_picks["Average Return (%)"].mean() if len(with_picks) else np.nan,
-            "Median Return (%)": median,
-            "Hit Rate (%)": group["Hits"].sum() / measured_total * 100 if measured_total else np.nan,
-            "Benchmark Return (%)": with_picks["Benchmark Return (%)"].mean() if len(with_picks) else np.nan,
-            "Excess Return (pp)": with_picks["Excess Return (pp)"].mean() if len(with_picks) else np.nan,
-            "Missing at End (%)": group["Missing at end"].sum() / picks_total * 100 if picks_total else np.nan,
-        })
-    summary = pd.DataFrame(rows, columns=SUMMARY_COLUMNS)
-    return summary.sort_values("Excess Return (pp)", ascending=False, na_position="last").reset_index(drop=True)
 
 
 # --------------------------------------------------------------------------
@@ -526,11 +295,11 @@ OVERVIEW_SCREENS = {
     "Net-Net": {"columns": ["Net-Net – Full Current Assets", "Net-Net – Cash+Inv+Rec"]},
     "Vantage": {"columns": ["Vantage"]},
 }
-MAIN_SCREENS = ["Magic Formula", "Vijay Malik", "CCP", "Underestimated"]
+MAIN_SCREENS = ["Magic Formula", "Vijay Malik Pro", "CCP", "Underestimated"]
 # How each main screen's best names are picked: (column, ascending) pairs, applied in order.
 TOP_NAME_ORDER = {
     "Magic Formula": [("Magic Rank – Plain WC", True), ("Magic Rank – Ex Cash", True)],
-    "Vijay Malik": [("Vijay Malik Pro Score", False), ("Market Cap (Cr)", False)],
+    "Vijay Malik Pro": [("Vijay Malik Pro Score", False), ("Market Cap (Cr)", False)],
     "CCP": [("Market Cap (Cr)", False)],
     "Underestimated": [("Underestimated Rank", True), ("Market Cap (Cr)", False)],
 }
@@ -595,3 +364,147 @@ def baseline_snapshot(today: date | None = None, folder: str = SNAPSHOT_FOLDER) 
     today = today or date.today()
     earlier = [d for d in list_snapshots(folder) if d < today]
     return earlier[-1] if earlier else None
+
+
+# --------------------------------------------------------------------------
+# Track Record by monthly cohort, priced from the Market data store
+# --------------------------------------------------------------------------
+
+MARKET_FLOOR_CR = 500.0  # the market each screen is compared with: every company at or above this market cap
+JUDGE_AFTER_MONTHS = 12  # months of cohorts before a screen's record means much
+LEAD_MARGIN_PP = 1.0  # a lead or lag smaller than this, in points, counts as level with the market
+
+
+def monthly_cohorts(dates: list[date]) -> list[date]:
+    """The first snapshot of each calendar month: the ones Track Record measures, however often snapshots are saved."""
+    firsts: dict[tuple[int, int], date] = {}
+    for day in sorted(dates):
+        firsts.setdefault((day.year, day.month), day)
+    return list(firsts.values())
+
+
+def screen_available(frame: pd.DataFrame) -> dict[str, bool]:
+    """Whether a snapshot holds verdicts for each OVERVIEW_SCREENS screen. An early snapshot can predate a screen;
+    load_snapshot then fills its column with blanks, so a column needs at least one value to count."""
+    def present(column):
+        return column in frame and frame[column].notna().any()
+
+    return {
+        name: present(rule["score"]) if "score" in rule else any(present(c) for c in rule["columns"])
+        for name, rule in OVERVIEW_SCREENS.items()
+    }
+
+
+def price_returns(closes: pd.DataFrame, start, end=None) -> pd.Series:
+    """Per symbol, % change from its close on `start` (or the last trading day before) to its close on `end` (the
+    latest by default). NaN for a symbol with no price at either end. `closes`: date x symbol (prices.close_panel)."""
+    if closes.empty:
+        return pd.Series(dtype=float)
+    upto = closes[closes.index <= pd.Timestamp(end)] if end is not None else closes
+    before = closes[closes.index <= pd.Timestamp(start)]
+    if before.empty or upto.empty:
+        return pd.Series(np.nan, index=closes.columns)
+    first, last = before.ffill().iloc[-1], upto.ffill().iloc[-1]
+    return ((last / first - 1) * 100).where((first > 0) & (last > 0))
+
+
+def cohort_record(frame: pd.DataFrame, closes: pd.DataFrame, start: date, end=None, floor: float = MARKET_FLOOR_CR) -> pd.DataFrame:
+    """One cohort: per OVERVIEW_SCREENS screen, Picks, Priced, Average (%), Median (%), Ahead (%) (share of priced picks
+    that beat the market's average), Market (%) (equal-weighted average of every priced company at or above `floor`
+    in that snapshot) and Lead (pp). A screen the snapshot predates has Picks NaN."""
+    returns = price_returns(closes, start, end)
+    caps = pd.to_numeric(frame.drop_duplicates("Symbol").set_index("Symbol")["Market Cap (Cr)"], errors="coerce")
+    market = returns.reindex(caps.index[caps >= floor]).dropna()
+    market_avg = market.mean() if len(market) else np.nan
+    verdicts, available = screen_verdicts(frame), screen_available(frame)
+    rows = []
+    for screen in OVERVIEW_SCREENS:
+        if not available[screen]:
+            rows.append({"Screen": screen, "Picks": np.nan, "Priced": np.nan, "Average (%)": np.nan, "Median (%)": np.nan,
+                         "Ahead (%)": np.nan, "Market (%)": market_avg, "Lead (pp)": np.nan})
+            continue
+        picked = returns.reindex(verdicts.index[verdicts[screen]])
+        priced = picked.dropna()
+        avg = priced.mean() if len(priced) else np.nan
+        rows.append({
+            "Screen": screen, "Picks": len(picked), "Priced": len(priced), "Average (%)": avg,
+            "Median (%)": priced.median() if len(priced) else np.nan,
+            "Ahead (%)": (priced > market_avg).mean() * 100 if len(priced) else np.nan,
+            "Market (%)": market_avg, "Lead (pp)": avg - market_avg if pd.notna(avg) else np.nan,
+        })
+    return pd.DataFrame(rows).assign(Cohort=start)
+
+
+def screen_scoreboard(per_cohort: pd.DataFrame) -> pd.DataFrame:
+    """Per screen, over every cohort it was measured in: Cohorts, Lead (pp) (average of the cohorts' leads, each
+    cohort counting once), Ahead (%) (average share of picks ahead), Picks (average per cohort) and Verdict
+    ("Ahead", "Behind" or "Level", by LEAD_MARGIN_PP). Largest lead first; unmeasured screens last."""
+    measured = per_cohort.dropna(subset=["Lead (pp)"])
+    board = measured.groupby("Screen").agg(
+        Cohorts=("Cohort", "nunique"), **{"Lead (pp)": ("Lead (pp)", "mean"), "Ahead (%)": ("Ahead (%)", "mean"),
+                                          "Picks": ("Priced", "mean")})
+    board = board.reindex(list(OVERVIEW_SCREENS)).rename_axis("Screen").reset_index()
+    board["Verdict"] = [
+        "—" if pd.isna(v) else "Ahead" if v >= LEAD_MARGIN_PP else "Behind" if v <= -LEAD_MARGIN_PP else "Level"
+        for v in board["Lead (pp)"]
+    ]
+    return board.sort_values("Lead (pp)", ascending=False, na_position="last").reset_index(drop=True)
+
+
+def track_record_headline(board: pd.DataFrame, cohorts: int) -> str:
+    """One sentence: which screens lead and lag, and how much evidence there is."""
+    ahead = board.loc[board["Verdict"] == "Ahead", "Screen"].tolist()
+    behind = board.loc[board["Verdict"] == "Behind", "Screen"].tolist()
+    join = lambda names: names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]  # noqa: E731
+    parts = []
+    if ahead:
+        parts.append(f"{join(ahead)} {'is' if len(ahead) == 1 else 'are'} ahead of the market")
+    if behind:
+        parts.append(f"{join(behind)} {'is' if len(behind) == 1 else 'are'} behind")
+    said = "; ".join(parts) if parts else "Every screen is level with the market"
+    said = said[0].upper() + said[1:]
+    if cohorts < JUDGE_AFTER_MONTHS:
+        said += f". Too early to judge: {cohorts} of {JUDGE_AFTER_MONTHS} months"
+    return said
+
+
+def cohort_picks(frame: pd.DataFrame, closes: pd.DataFrame, start: date, screen: str, end=None) -> pd.DataFrame:
+    """One screen's picks in one cohort, best first: Symbol, Basic Industry, Price then, Price now, Return (%).
+    Picks with no price have NaN prices and return."""
+    verdicts = screen_verdicts(frame)
+    symbols = list(verdicts.index[verdicts[screen]])
+    info = frame.drop_duplicates("Symbol").set_index(frame.drop_duplicates("Symbol")["Symbol"].astype(str))
+    known = [s for s in symbols if s in closes.columns]
+    window = closes[known] if known else pd.DataFrame(index=pd.DatetimeIndex([]))
+    before = window[window.index <= pd.Timestamp(start)].ffill()
+    upto = window[window.index <= pd.Timestamp(end)].ffill() if end is not None else window.ffill()
+    then = before.iloc[-1] if len(before) else pd.Series(dtype=float)
+    now = upto.iloc[-1] if len(upto) else pd.Series(dtype=float)
+    out = pd.DataFrame({
+        "Symbol": symbols,
+        "Basic Industry": info.reindex(symbols)["Basic Industry"].to_numpy() if "Basic Industry" in info else None,
+        "Price then": then.reindex(symbols).to_numpy(dtype=float),
+        "Price now": now.reindex(symbols).to_numpy(dtype=float),
+    })
+    out["Return (%)"] = (out["Price now"] / out["Price then"] - 1) * 100
+    return out.sort_values("Return (%)", ascending=False, na_position="last").reset_index(drop=True)
+
+
+HORIZON_MONTHS = (1, 3, 6, 12)
+
+
+def fixed_horizons(snapshots: dict, closes: pd.DataFrame, last_price_day, floor: float = MARKET_FLOOR_CR) -> pd.DataFrame:
+    """Each screen's average lead over the market after exactly 1, 3, 6 and 12 months, over the cohorts old enough
+    for that horizon. `snapshots`: cohort date -> snapshot frame. Columns Screen, then "1 month" ... "12 months" (lead,
+    pp) and the cohorts behind each ("1 month cohorts", ...); only horizons with at least one cohort are included."""
+    out = pd.DataFrame({"Screen": list(OVERVIEW_SCREENS)})
+    for months in HORIZON_MONTHS:
+        label = f"{months} month" + ("s" if months > 1 else "")
+        ready = [d for d in snapshots if pd.Timestamp(d) + pd.DateOffset(months=months) <= pd.Timestamp(last_price_day)]
+        if not ready:
+            continue
+        per = pd.concat([cohort_record(snapshots[d], closes, d, pd.Timestamp(d) + pd.DateOffset(months=months), floor) for d in ready])
+        lead = per.dropna(subset=["Lead (pp)"]).groupby("Screen")["Lead (pp)"].agg(["mean", "count"])
+        out[label] = out["Screen"].map(lead["mean"])
+        out[f"{label} cohorts"] = out["Screen"].map(lead["count"]).fillna(0).astype(int)
+    return out

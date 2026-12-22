@@ -2,6 +2,7 @@ import html
 import math
 
 import altair as alt
+import numpy as np
 import pandas as pd
 import streamlit as st
 
@@ -1072,3 +1073,75 @@ def render_screen_agreement(agreement: pd.DataFrame, screens: list[str], held: s
         x=alt.X("Screen:N", sort=screens + ["Screens"]), y=y, text="Text:N")
     chart = alt.layer(grid, dots, total).resolve_scale(x="shared").properties(height=34 * len(rows) + 40)
     st.altair_chart(chart.configure_view(strokeWidth=0), width="stretch")
+
+
+TRACK_GREEN, TRACK_ORANGE, TRACK_GREY, TRACK_INK = "#2E7D4F", "#C2410C", "#B8BEC8", "#1E3A5F"
+
+
+def render_screen_scoreboard(board: pd.DataFrame, per_cohort: pd.DataFrame, margin: float) -> None:
+    """One bar per screen: its average lead over the market, in points (green ahead, orange behind, grey level within
+    `margin`). A small dark dot per month shows whether the lead is steady. From history.screen_scoreboard()."""
+    shown = board.dropna(subset=["Lead (pp)"]).copy()
+    order = shown["Screen"].tolist()
+    shown["Tone"] = ["Ahead" if v >= margin else "Behind" if v <= -margin else "Level" for v in shown["Lead (pp)"]]
+    shown["Label"] = [f"{v:+.1f} pts · {a:.0f}% of picks ahead" for v, a in zip(shown["Lead (pp)"], shown["Ahead (%)"])]
+    dots = per_cohort.dropna(subset=["Lead (pp)"]).assign(Month=lambda f: [f"{d:%b %Y}" for d in pd.to_datetime(f["Cohort"])])
+    furthest = dots.groupby("Screen")["Lead (pp)"].max()  # the label starts right of the bar and of every dot
+    shown["End"] = [max(lead, furthest.get(name, lead), 0) for name, lead in zip(shown["Screen"], shown["Lead (pp)"])]
+    span = max(abs(dots["Lead (pp)"]).max() if len(dots) else 1, abs(shown["Lead (pp)"]).max() if len(shown) else 1, 1.0)
+    scale = alt.Scale(domain=[-span * 1.15, span * 1.9], nice=False)
+    y = alt.Y("Screen:N", sort=order, title=None, axis=alt.Axis(labelFontSize=14, ticks=False, domain=False, labelPadding=10, labelLimit=180))
+    tone = alt.Color("Tone:N", scale=alt.Scale(domain=["Ahead", "Level", "Behind"], range=[TRACK_GREEN, TRACK_GREY, TRACK_ORANGE]), legend=None)
+    bars = alt.Chart(shown).mark_bar(height=18, cornerRadius=2).encode(
+        x=alt.X("Lead (pp):Q", scale=scale, title="Lead over the market, points", axis=alt.Axis(grid=False, tickCount=5)),
+        y=y, color=tone, tooltip=["Screen", alt.Tooltip("Lead (pp):Q", format="+.1f"), alt.Tooltip("Ahead (%):Q", format=".0f"), "Cohorts"])
+    month_dots = alt.Chart(dots[dots["Screen"].isin(order)]).mark_circle(size=55, color=TRACK_INK, opacity=0.9).encode(
+        x=alt.X("Lead (pp):Q", scale=scale), y=y, tooltip=["Screen", "Month", alt.Tooltip("Lead (pp):Q", format="+.1f")])
+    labels = alt.Chart(shown).mark_text(align="left", dx=12, fontSize=13, color="#4A5361").encode(
+        x=alt.X("End:Q", scale=scale), y=y, text="Label:N")
+    zero = alt.Chart(pd.DataFrame({"x": [0]})).mark_rule(color="#6B7280").encode(x=alt.X("x:Q", scale=scale))
+    chart = alt.layer(bars, zero, month_dots, labels).properties(height=40 * len(order) + 30)
+    st.altair_chart(chart.configure_view(strokeWidth=0), width="stretch")
+
+
+def render_pick_returns(picks: pd.DataFrame, market: float, label_count: int = 3) -> None:
+    """Each pick's return since it was picked, against the market's (dashed line). Up to 20 picks get a bar each;
+    more are drawn as dots, with the best and worst few named. From history.cohort_picks()."""
+    priced = picks.dropna(subset=["Return (%)"]).copy()
+    if priced.empty:
+        return
+    priced["Ahead"] = priced["Return (%)"] > market
+    priced["Text"] = [f"{v:+.1f}%".replace("-", "−") for v in priced["Return (%)"]]
+    tone = alt.Color("Ahead:N", scale=alt.Scale(domain=[True, False], range=[TRACK_GREEN, TRACK_ORANGE]), legend=None)
+    low, high = min(priced["Return (%)"].min(), market, 0), max(priced["Return (%)"].max(), market, 0)
+    pad = max(high - low, 2) * 0.12
+    scale = alt.Scale(domain=[low - pad * 2.5, high + pad * 2.5], nice=False)
+    rule = alt.Chart(pd.DataFrame({"x": [market], "Text": [f"Market {market:+.1f}%"]}))
+    tooltip = ["Symbol", "Basic Industry", alt.Tooltip("Return (%):Q", format="+.1f")]
+    if len(priced) <= 20:
+        order = priced["Symbol"].tolist()
+        y = alt.Y("Symbol:N", sort=order, title=None, axis=alt.Axis(labelFontSize=13, ticks=False, domain=False, labelPadding=8))
+        x = alt.X("Return (%):Q", scale=scale, title="Return since picked, %", axis=alt.Axis(grid=False, tickCount=8))
+        layers = [
+            alt.Chart(priced).mark_bar(height=14).encode(x=x, y=y, color=tone, tooltip=tooltip),
+            alt.Chart(priced[priced["Return (%)"] >= 0]).mark_text(align="left", dx=6, fontSize=12, color="#4A5361").encode(
+                x=alt.X("Return (%):Q", scale=scale), y=y, text="Text:N"),
+            alt.Chart(priced[priced["Return (%)"] < 0]).mark_text(align="right", dx=-6, fontSize=12, color="#4A5361").encode(
+                x=alt.X("Return (%):Q", scale=scale), y=y, text="Text:N"),
+            rule.mark_rule(strokeDash=[5, 4], color=TRACK_INK).encode(x=alt.X("x:Q", scale=scale)),
+        ]
+        height = 26 * len(order) + 30
+    else:
+        priced["Row"] = (np.arange(len(priced)) % 7) - 3  # spread the dots so they don't sit on top of each other
+        named = pd.concat([priced.nlargest(label_count, "Return (%)"), priced.nsmallest(label_count, "Return (%)")])
+        x = alt.X("Return (%):Q", scale=scale, title="Return since picked, %", axis=alt.Axis(grid=False, tickCount=8))
+        y = alt.Y("Row:Q", axis=None, scale=alt.Scale(domain=[-5, 5]))
+        layers = [
+            alt.Chart(priced).mark_circle(size=70, opacity=0.8).encode(x=x, y=y, color=tone, tooltip=tooltip),
+            alt.Chart(named).mark_text(dy=-11, fontSize=12, color="#374151").encode(x=alt.X("Return (%):Q", scale=scale), y=y, text="Symbol:N"),
+            rule.mark_rule(strokeDash=[5, 4], color=TRACK_INK).encode(x=alt.X("x:Q", scale=scale)),
+        ]
+        height = 220
+    layers.append(rule.mark_text(align="left", dx=5, dy=-4, fontSize=12, color=TRACK_INK, baseline="bottom").encode(
+        x=alt.X("x:Q", scale=scale), y=alt.value(0), text="Text:N"))
+    st.altair_chart(alt.layer(*layers).properties(height=height).configure_view(strokeWidth=0), width="stretch")

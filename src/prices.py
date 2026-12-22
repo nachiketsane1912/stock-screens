@@ -160,3 +160,21 @@ def macro_monthly() -> pd.DataFrame:
     if store is None or not hasattr(store, "macro_monthly"):
         return pd.DataFrame()
     return store.macro_monthly()
+
+
+def close_panel(symbols: Iterable[str], start=None) -> pd.DataFrame:
+    """Daily closes, date x symbol, from `start`; symbols the store doesn't have are left out. Empty without a store."""
+    wanted = _clean(symbols)
+    if not store_available():
+        return pd.DataFrame()
+    # Read the whole panel and pick columns here: store.panel(symbols=...) re-reads the parquet schema once per symbol,
+    # which took over a minute for ~2,800 symbols against well under a second for the whole file.
+    panel = store.panel("close", None, start=start)
+    return panel[[s for s in wanted if s in panel.columns]]
+
+
+def index_closes(name: str = MARKET_INDEX) -> pd.Series:
+    """One index's daily closes ('NIFTY 500', say). Empty if the store doesn't have it."""
+    if store is None or not store_paths.index_file(name).exists():
+        return pd.Series(dtype=float)
+    return store.index(name)["close"]
